@@ -1,0 +1,61 @@
+{
+  "name": "@mearl/provider-desktop",
+  "version": "0.1.0",
+  "description": "Control native macOS application windows with Mearl",
+  "type": "module",
+  "os": ["darwin"],
+  "engines": { "node": ">=20.18.0" },
+  "packageManager": "pnpm@10.34.5",
+  "bin": { "mearl-desktop-helper": "dist/desktop-helper" },
+  "files": ["dist", "README.md", "README.en.md"],
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "build": "tsc && swiftc -parse-as-library -O -target $(uname -m)-apple-macos14.0 native/Desktop.swift -o dist/desktop-helper"
+  },
+  "dependencies": {
+    "@mearl/browser-core": "3.3.0",
+    "@mearl/provider": "3.3.0"
+  },
+  "devDependencies": {
+    "@types/node": "^24.9.0",
+    "typescript": "^5.8.3"
+  },
+  "mearl": {
+    "provider": {
+      "providerId": "desktop",
+      "name": "Desktop App",
+      "protocolVersion": 3,
+      "entry": "./dist/runtime.js",
+      "browserType": {
+        "name": "桌面 App",
+        "locales": { "en": { "name": "Desktop App" } },
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "appId": { "type": "string", "minLength": 1, "maxLength": 256 },
+            "attachExisting": { "type": "boolean" }
+          },
+          "required": ["appId"],
+          "additionalProperties": false
+        },
+        "dynamicLaunchForm": true,
+        "launchForm": {
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "appId": { "type": "string", "title": "App Bundle ID" },
+              "attachExisting": { "type": "boolean", "title": "接入已运行的 App" }
+            },
+            "required": ["appId"],
+            "additionalProperties": false
+          }
+        },
+        "help": [
+          "需要 macOS 14 或更高版本。允许运行 Mearl Provider 的进程访问辅助功能，截图还需要屏幕录制权限。",
+          "在 browser_manage launch 的 providerOptions 中传入 appId。用 attachExisting: true 接入已运行的 App。",
+          "用 tab_list 查看 App 窗口，使用返回的 tabId 获取快照或操作控件。"
+        ]
+      }
+    }
+  }
+}
