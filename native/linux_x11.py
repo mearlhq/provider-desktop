@@ -96,13 +96,18 @@ class X11:
         return translated.x, translated.y, geometry.width, geometry.height
 
     def target(self, pid, title, bounds):
+        clients = self.property(self.root, '_NET_CLIENT_LIST', self.atom.WINDOW)[:4096]
+        if not clients:
+            raise Failure('The X11 window manager did not list any client windows (_NET_CLIENT_LIST).')
+        pid_matches = 0
         matching = []
-        for xid in self.property(self.root, '_NET_CLIENT_LIST', self.atom.WINDOW)[:4096]:
+        for xid in clients:
             window = self.display.create_resource_object('window', xid)
             try:
                 owner = self.property(window, '_NET_WM_PID', self.atom.CARDINAL)
                 if len(owner) != 1 or owner[0] != pid:
                     continue
+                pid_matches += 1
                 raw = self.property(window, '_NET_WM_NAME', self.name('UTF8_STRING'))
                 name = raw.decode('utf-8', 'replace') if isinstance(raw, bytes) else window.get_wm_name()
                 same_title = bool(title and name and title == name)
@@ -116,7 +121,11 @@ class X11:
             return confirmed[0]
         if not confirmed and len(matching) == 1:
             return matching[0][0]
-        raise Failure('The AT-SPI window could not be matched uniquely to an X11 window.')
+        if not pid_matches:
+            raise Failure(f'No X11 client window reports PID {pid}. Check that Mearl and the app use the same X11 session.')
+        if not matching:
+            raise Failure(f'No X11 client window for PID {pid} matched the AT-SPI title or bounds. Run tab_list again.')
+        raise Failure(f'Multiple X11 client windows for PID {pid} matched the AT-SPI window. Run tab_list to check the target.')
 
     def client_message(self, window, name, data, root=False):
         message = self.events.ClientMessage(window=window, client_type=self.name(name), data=(32, data))

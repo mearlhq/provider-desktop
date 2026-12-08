@@ -38,6 +38,8 @@ mearl browser_list --connector '<connector>'
 
 进程仍在运行、但暂时无法通过 AT-SPI 接入时，启动返回 `running_disconnected`。通过同一个 Connector 查找 Chrome 的扩展实例来操作网页。如果启动器把请求转给已有实例后退出，Mearl 可能无法确认目标进程。此时先查看浏览器列表或桌面 App 列表再决定是否重试。修复 AT-SPI 初始化问题后，从图形会话重新启动 Mearl，再接入原生 App。
 
+如果这份 Chrome 已开启远程调试，也可以在同一个 Connector 上用 `browser_manage attach` 选择 `cdp` 接入。网页操作使用接入结果的 `browserId`，沿用该 Chrome profile 的登录态。
+
 ## 操作与焦点
 
 - `page_snapshot` 的 `full` 模式读取 macOS 无障碍树、Windows UI Automation 树或 Linux AT-SPI 树。可访问的菜单项、下拉框、弹窗和文件选择器使用普通控件引用。菜单打开后重新获取快照来查找菜单项。
@@ -46,8 +48,8 @@ mearl browser_list --connector '<connector>'
 - `page_wait` 可等待文本、快照引用的状态或指定时长。`page_press` 支持常用键，可用 macOS 的确认或取消无障碍动作处理部分窗口。物理按键和拖动要求目标窗口在前台。坐标拖动也需要当前窗口的截图。
 - macOS 默认后台启动并优先使用无障碍动作。需要物理点击、按键或拖动时，Provider 会尝试将对应的 `tabId` 窗口带到前台，检查焦点后再发送输入。截图坐标还需要匹配当前窗口位置。Mearl 菜单栏可以暂停或恢复操作，暂停期间仍可读取快照和查看预览。选择「显示窗口预览」才会采集最近操作的窗口，关闭小窗即停止采集。
 - Windows 默认请求以最小化方式启动，具体表现取决于 App。需要操作可见窗口时可用 `background: false` 启动，或先将窗口带到前台。Windows 截图由 App 响应系统窗口捕获请求，部分硬件渲染应用可能返回空白。
-- Linux 在 X11 和 Wayland 下都可通过 AT-SPI 枚举窗口、读取结构、点击控件、输入和滚动。后台操作和关闭窗口取决于 App 暴露的动作。默认启动不请求前台激活，窗口是否抢焦点由桌面环境和 App 决定。
-- X11 的窗口截图和物理键鼠输入都需要兼容 EWMH 的窗口管理器。截图需要 Composite 扩展，物理输入需要 XTEST，且要求目标窗口已在前台。Wayland 下可继续使用 `@eN` 操作，截图和物理键鼠动作会返回不支持的提示。
+- Linux 在 X11 和 Wayland 下都可通过 AT-SPI 枚举窗口、读取结构、点击控件、输入和滚动。快照只包含窗口框架时会返回 `warnings`，可通过浏览器扩展或 CDP 读取网页内容。后台操作和关闭窗口取决于 App 暴露的动作。默认启动不请求前台激活，窗口是否抢焦点由桌面环境和 App 决定。
+- X11 的窗口截图和物理键鼠输入都需要兼容 EWMH 的窗口管理器，并需要把 AT-SPI 窗口匹配到唯一的 X11 窗口。截图需要 Composite 扩展，物理输入需要 XTEST，且要求目标窗口已在前台。Wayland 下可继续使用 `@eN` 操作，截图和物理键鼠动作会返回不支持的提示。
 
 自绘控件的结构化覆盖取决于 App 提供的无障碍信息。Windows 后端、Intel Mac 和 macOS 新用户首次授权仍待实际设备验证。
 

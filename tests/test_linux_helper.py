@@ -134,6 +134,18 @@ class LinuxHelperTests(unittest.TestCase):
         with self.assertRaisesRegex(Failure, 'no longer attached'):
             self.desktop.perform('windows', params)
 
+    def test_snapshot_warns_for_frame_only_but_not_a_node_limit(self):
+        params = self.attached()
+        limited = self.snapshot(params, limit=1)
+        self.assertTrue(limited['truncated'])
+        self.assertNotIn('warnings', limited)
+
+        self.window.children.clear()
+        result = self.snapshot(params)
+        self.assertEqual(result['tree']['name'], 'Example')
+        self.assertFalse(result['truncated'])
+        self.assertIn('only the window frame', result['warnings'][0])
+
     def test_close_must_be_graceful_and_owned(self):
         params = self.attached()
         with self.assertRaisesRegex(Failure, 'Use detach'):
@@ -235,6 +247,42 @@ class LinuxHelperTests(unittest.TestCase):
 
 
 class X11Tests(unittest.TestCase):
+    def test_target_distinguishes_missing_and_ambiguous_matches(self):
+        native = X11.__new__(X11)
+        native.root = 0
+        native.atom = SimpleNamespace(WINDOW=1, CARDINAL=2)
+        native.display = SimpleNamespace(create_resource_object=lambda _, xid: xid)
+        native.name = lambda name: name
+        native.errors = SimpleNamespace(XError=RuntimeError)
+        windows = {}
+
+        def read_property(window, name, _type):
+            if name == '_NET_CLIENT_LIST':
+                return list(windows)
+            owner, title, _ = windows[window]
+            return (owner,) if name == '_NET_WM_PID' else title.encode()
+
+        native.property = read_property
+        native.geometry = lambda window: windows[window][2]
+        bounds = (10, 20, 320, 200)
+        other_bounds = (50, 60, 320, 200)
+        cases = [
+            ({}, 'did not list any client windows'),
+            ({1: (502, 'Example', bounds)}, 'No X11 client window reports PID 501'),
+            ({1: (501, 'Other', other_bounds)}, 'matched the AT-SPI title or bounds'),
+            ({1: (501, 'Example', other_bounds), 2: (501, 'Other', bounds)}, 'Multiple X11 client windows'),
+        ]
+        for client_windows, message in cases:
+            with self.subTest(message=message):
+                windows.clear()
+                windows.update(client_windows)
+                with self.assertRaisesRegex(Failure, message) as failure:
+                    native.target(501, 'Example', bounds)
+                self.assertTrue(failure.exception.precondition)
+
+        windows[3] = (501, 'Example', bounds)
+        self.assertEqual(native.target(501, 'Example', bounds), 3)
+
     def test_pixel_conversion_uses_drawable_rgb_channels(self):
         raw = bytes.fromhex('302010ff607050ff')
         png = png_image(raw, 2, 1, 32, 32, True, (0xff0000, 0xff00, 0xff))

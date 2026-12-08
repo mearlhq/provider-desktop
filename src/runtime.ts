@@ -155,13 +155,18 @@ async function invoke(request: ProviderActionContext): Promise<unknown> {
         const maxNodes = bounded(data.maxNodes, 'maxNodes', 200, 1000);
         const maxChars = bounded(data.maxChars, 'maxChars', 24_000, 200_000);
         const depth = bounded(data.depth, 'depth', 15, 40);
-        const { tree, truncated } = await call<{ tree: SnapshotNodeBase; truncated: boolean }>('snapshot', {
+        const { tree, truncated, warnings } = await call<{
+          tree: SnapshotNodeBase; truncated: boolean; warnings?: string[];
+        }>('snapshot', {
           tabId: data.tabId, maxNodes, depth,
         });
         const lines: string[] = [];
         formatSnapshotNode(tree, 0, lines);
         const result = formatSnapshotWithLimits(lines, { maxChars, maxNodes });
-        return { ...result, truncated: result.truncated || truncated, mode: 'full', source: 'ax' };
+        return {
+          ...result, truncated: result.truncated || truncated, mode: 'full', source: 'ax',
+          ...(warnings?.length ? { warnings } : {}),
+        };
       }
       case 'page_click': {
         validateOptions(action, data, ['selector', 'point', 'clickMode']);

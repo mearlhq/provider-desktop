@@ -416,7 +416,13 @@ class Desktop:
             seen[level:] = [item]
             truncated |= level == depth and safe(node.get_child_count, 0) > 0
         window.refs = refs
-        return {'tree': tree, 'truncated': truncated}
+        result = {'tree': tree, 'truncated': truncated}
+        if len(refs) == 1 and not truncated:
+            result['warnings'] = [
+                'The AT-SPI snapshot contains only the window frame. '
+                'For web page content, use the browser extension or a CDP connection.'
+            ]
+        return result
 
     def ancestors(self, node, root):
         seen = set()

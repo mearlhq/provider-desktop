@@ -38,6 +38,8 @@ mearl browser_list --connector '<connector>'
 
 Launch returns `running_disconnected` when the process is still running and AT-SPI control is unavailable. Find the Chrome extension instance on the same Connector to control web pages. A launcher can hand over the request to an existing instance and exit before Mearl identifies the resulting process. Check the browser list or desktop App picker before retrying. After fixing an AT-SPI initialization problem, restart Mearl from the graphical session and attach to the native app.
 
+If that Chrome instance has remote debugging enabled, use `browser_manage attach` with the `cdp` provider on the same Connector. Use the returned `browserId` for web actions. The connection uses the sign-in state of that Chrome profile.
+
 ## Actions and focus
 
 - `page_snapshot` in `full` mode reads the macOS accessibility, Windows UI Automation, or Linux AT-SPI tree. Accessible menus, drop-downs, modal controls, and file choosers use regular control refs. Take another snapshot after opening a menu.
@@ -46,8 +48,8 @@ Launch returns `running_disconnected` when the process is still running and AT-S
 - `page_wait` accepts a ref, text, or a duration. `page_press` supports common keys and can use macOS accessibility confirm and cancel actions where available. Physical keyboard input and drags require the target window in the foreground. Coordinate drags also require a current screenshot.
 - macOS launches apps in the background by default and uses accessibility actions when available. When physical clicks, keys, or drags are required, the provider tries to raise the window for the given `tabId` and checks focus before sending input. Screenshot coordinates must still match the current window position. The menu bar item can pause and resume actions. Snapshots and the preview remain available while paused. Choose Show Window Preview to capture the last controlled window. Closing the preview stops capture.
 - On Windows, the default launch requests a minimized app window. Applications can handle that request differently. Window screenshots use system window capture and depend on the app's rendering support.
-- On Linux, AT-SPI supports window enumeration, snapshots, control clicks, typing, and scrolling on X11 and Wayland. Background actions and window closing depend on what the app exposes. The default launch does not request activation. The desktop and app decide whether the new window takes focus.
-- X11 screenshots and physical input require an EWMH-compatible window manager. Screenshots use Composite. Physical input requires XTEST and the target window in the foreground. On Wayland, use `@eN` control refs. Screenshot and physical input actions return an unsupported-action message.
+- On Linux, AT-SPI supports window enumeration, snapshots, control clicks, typing, and scrolling on X11 and Wayland. A snapshot containing only the window frame includes `warnings`. Use the browser extension or CDP to read web page content. Background actions and window closing depend on what the app exposes. The default launch does not request activation. The desktop and app decide whether the new window takes focus.
+- X11 window screenshots and physical input require an EWMH-compatible window manager and a unique X11 match for the AT-SPI window. Screenshots use Composite. Physical input requires XTEST and the target window in the foreground. On Wayland, use `@eN` control refs. Screenshot and physical input actions return an unsupported-action message.
 
 Structured action coverage depends on the app's accessibility implementation. Windows, Intel Macs, and first-run permission prompts on a fresh macOS account still need device verification.
 
