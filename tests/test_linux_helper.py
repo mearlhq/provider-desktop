@@ -159,6 +159,49 @@ class LinuxHelperTests(unittest.TestCase):
         self.assertEqual(args[0][0], ['/usr/bin/fixture'])
         self.assertNotIn('shell', args[0][1])
 
+    def test_desktop_entry_launch_and_atspi_attachment_are_independent(self):
+        self.root.children = [self.other]
+        calls = []
+        entry = SimpleNamespace(get_display_name=lambda: 'Example Launcher', get_boolean=lambda _: False)
+        def launch(selected, background, started):
+            calls.append((selected, background))
+            started(501)
+        self.desktop.launchers = SimpleNamespace(entry=lambda _: entry, launch=launch)
+        clock = [1000]
+        def pass_confirmation_window(_delay):
+            clock[0] += 6001
+        with (patch.dict(os.environ, {'WAYLAND_DISPLAY': 'wayland-0'}),
+              patch('linux_helper.now_ms', side_effect=lambda: clock[0]),
+              patch('linux_helper.time.sleep', side_effect=pass_confirmation_window)):
+            result = self.desktop.perform('open', {'appId': 'example.desktop', 'background': False})
+        self.assertEqual(calls, [(entry, False)])
+        self.assertEqual(result['title'], 'Example Launcher')
+        self.assertEqual(result['pid'], 501)
+        self.assertIn('could not attach with AT-SPI', result['accessibilityMessage'])
+        self.assertTrue(result['owned'])
+        self.assertEqual(self.desktop.perform('alive', {'apps': [result]}), [501])
+        with self.assertRaisesRegex(Failure, 'no AT-SPI attachment'):
+            self.desktop.perform('windows', result)
+
+        self.root.add(self.app)
+        attached = self.desktop.perform('open', {'appId': 'pid:501', 'operation': 'attach'})
+        self.assertEqual(attached['pid'], result['pid'])
+        self.assertTrue(attached['owned'])
+        self.assertNotIn('accessibilityMessage', attached)
+        self.assertEqual(len(self.desktop.perform('windows', attached)['tabs']), 1)
+
+    def test_desktop_entry_dispatch_without_a_live_pid_is_uncertain(self):
+        def launch(_entry, _background, started):
+            started(501)
+            self.identities[501] = 'pid-reused'
+        entry = SimpleNamespace(get_display_name=lambda: 'Example Launcher', get_boolean=lambda _: False)
+        self.desktop.launchers = SimpleNamespace(entry=lambda _: entry, launch=launch)
+        with patch.dict(os.environ, {'DISPLAY': ':99'}):
+            with self.assertRaisesRegex(Failure, 'request was sent') as error:
+                self.desktop.perform('open', {'appId': 'example.desktop'})
+        self.assertFalse(error.exception.precondition)
+        self.assertEqual(self.desktop.apps, {})
+
     def test_wayland_never_uses_the_xwayland_display_for_input(self):
         with patch.dict(os.environ, {'WAYLAND_DISPLAY': 'wayland-0', 'DISPLAY': ':0'}):
             self.assertIsNone(X11.open())

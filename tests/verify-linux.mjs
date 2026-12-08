@@ -1,17 +1,20 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { DesktopHelper, HelperError } from '../dist/helper.js';
 
 const fixture = `#!/usr/bin/python3
+import sys
 import gi
 gi.require_version('Gtk', '3.0')
 gi.require_version('Gdk', '3.0')
 from gi.repository import Gdk, Gtk
 
+assert sys.argv[1:] == ['--from-desktop']
+print('GTK fixture launched from its desktop entry', flush=True)
 window = Gtk.Window(title='Mearl Linux fixture')
 window.set_default_size(320, 180)
 window.connect('destroy', Gtk.main_quit)
@@ -37,7 +40,10 @@ Gtk.main()
 `;
 
 const directory = mkdtempSync(join(tmpdir(), 'mearl-linux-'));
-const appId = join(directory, 'gtk-fixture');
+const executable = join(directory, 'gtk-fixture');
+const appId = 'mearl-gtk-fixture.desktop';
+const applications = join(directory, 'applications');
+process.env.XDG_DATA_HOME = directory;
 const manager = spawn('openbox', ['--sm-disable'], { stdio: 'inherit' });
 const helper = new DesktopHelper(() => {});
 let app;
@@ -60,7 +66,10 @@ function find(node, name) {
 }
 
 try {
-  writeFileSync(appId, fixture, { mode: 0o700 });
+  writeFileSync(executable, fixture, { mode: 0o700 });
+  mkdirSync(applications);
+  writeFileSync(join(applications, appId), `[Desktop Entry]\nName=Mearl GTK Fixture\nType=Application\nExec="${executable}" --from-desktop\n`);
+  assert((await helper.request('apps', { operation: 'launch' })).some(option => option.value === appId));
   await delay(400);
   app = await helper.request('open', { appId, background: false });
   assert.equal(app.owned, true);
@@ -103,7 +112,7 @@ try {
 
   assert.deepEqual(await helper.request('closeWindow', params), { closed: true });
   app = undefined;
-  console.log('Verified Linux GTK launch, attach, window enumeration, AT-SPI actions and refs, X11 PNG and key input, and close.');
+  console.log('Verified Linux GTK desktop entry launch, attach, AT-SPI actions, X11 PNG and key input, and close.');
 } finally {
   if (app) {
     try { process.kill(app.pid, 'SIGTERM'); } catch (error) { if (error.code !== 'ESRCH') throw error; }

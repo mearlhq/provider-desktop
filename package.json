@@ -1,6 +1,6 @@
 {
   "name": "@mearl/provider-desktop",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "Control native macOS, Windows and Linux windows with Mearl",
   "license": "Apache-2.0",
   "type": "module",
@@ -107,8 +107,8 @@
           }
         },
         "help": [
-          "macOS 需要 14 或更高版本和辅助功能权限，截图需要屏幕录制权限。Windows 和 Linux 需要以当前桌面用户运行。Linux 需要 AT-SPI 和系统 Python。",
-          "使用 browser_manage launch 启动 App，使用 browser_manage attach 接入已运行的 App。通过 providerOptions.appId 指定 App。macOS 使用 Bundle ID 或 pid:<数字>。Windows 使用 exe 名称或绝对路径。Linux 可使用可执行文件名、绝对路径或 pid:<数字>。",
+          "macOS 需要 14 或更高版本和辅助功能权限，截图需要屏幕录制权限。Windows 和 Linux 需要以当前桌面用户运行。Linux 启动需要系统 Python 的 GIO 绑定，原生控制需要 AT-SPI。",
+          "使用 browser_manage launch 启动 App，使用 browser_manage attach 接入已运行的 App。通过 providerOptions.appId 指定 App。macOS 使用 Bundle ID 或 pid:<数字>。Windows 使用 exe 名称或绝对路径。Linux 启动使用已安装的 .desktop ID、可执行文件名或绝对路径，可用 pid:<数字> 接入。",
           "用 tab_list 查看 App 窗口，使用返回的 tabId 获取快照或操作控件。"
         ]
       }

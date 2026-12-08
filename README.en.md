@@ -14,9 +14,9 @@ npx @mearl/setup provider install @mearl/provider-desktop
 
 - **macOS 14 or later.** Allow the Mearl host in System Settings under Privacy & Security → Accessibility. Screenshots and previews also require Screen Recording permission. Identify an app by its bundle ID, such as `com.apple.calculator`. If multiple processes share a bundle ID, choose the process in the app picker or attach by `pid:<number>`.
 - **Windows.** Run the host as the signed-in user on an interactive desktop. Identify an app by its executable name or a local absolute path. The helper uses the built-in Windows PowerShell and UI Automation. The available windows depend on the user's session and process privileges.
-- **Linux.** Start Mearl from the signed-in user's graphical session so it inherits the desktop's D-Bus and display environment. Install system Python 3.9 or later, PyGObject, and AT-SPI. On Debian and Ubuntu, run `sudo apt install at-spi2-core python3-gi gir1.2-atspi-2.0`. On X11, install `python3-xlib` for additional actions. Use `pid:<number>` to attach to a running app, or enter an executable name or absolute path.
+- **Linux.** Start Mearl from the signed-in user's graphical session so it inherits the desktop's D-Bus and display environment. Launching requires system Python 3.9 or later and PyGObject. Native control requires AT-SPI. On Debian and Ubuntu, run `sudo apt install at-spi2-core python3-gi gir1.2-atspi-2.0`. On X11, install `python3-xlib` for additional actions. Launch with an installed `.desktop` ID, executable name, or absolute path. Use `pid:<number>` to attach to a running app.
 
-Browser Manager can list installed macOS apps and running Windows or Linux apps. It also accepts a manually entered app identifier.
+Browser Manager lists installed macOS and Linux apps and running Windows or Linux apps. It also accepts a manually entered app identifier.
 
 ```sh
 mearl browser_manage --local --payload '{"operation":"launch","provider":"desktop","providerOptions":{"appId":"com.apple.calculator"}}'
@@ -25,7 +25,18 @@ mearl page_snapshot --browser '<browserId>' --payload '{"tabId":1}'
 mearl page_click --browser '<browserId>' --payload '{"tabId":1,"selector":"<snapshot @eN>"}'
 ```
 
-Use `browser_manage attach` to connect to a running app. Use `detach` to keep it running. Use `close` to ask an app launched by the provider to quit. Use `tab_close` to close one window. When a confirmation opens, refresh the window list or snapshot before acting on it.
+Use `browser_manage attach` to connect to a running app. Use `detach` to keep it running. Use `close` to ask a connected app launched by the provider to quit. Use `tab_close` to close one window. When a confirmation opens, refresh the window list or snapshot before acting on it.
+
+### Launch Chrome on a remote Linux desktop
+
+Use the Connector running in the signed-in user's graphical session to start Chrome through its installed desktop entry. Chrome uses the entry's configuration and user profile.
+
+```sh
+mearl browser_manage --connector '<connector>' --payload '{"operation":"launch","provider":"desktop","providerOptions":{"appId":"google-chrome.desktop","background":false}}'
+mearl browser_list --connector '<connector>'
+```
+
+Launch returns `running_disconnected` when the process is still running and AT-SPI control is unavailable. Find the Chrome extension instance on the same Connector to control web pages. A launcher can hand over the request to an existing instance and exit before Mearl identifies the resulting process. Check the browser list or desktop App picker before retrying. After fixing an AT-SPI initialization problem, restart Mearl from the graphical session and attach to the native app.
 
 ## Actions and focus
 

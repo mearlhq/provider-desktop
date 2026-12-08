@@ -79,14 +79,47 @@ class Application:
     pid: int
     started: str
     title: str
-    root: object
+    root: object | None
     owned: bool
     windows: dict = field(default_factory=dict)
 
 
+class DesktopLaunchers:
+    def __init__(self, gio, glib, desktop_entry):
+        self.gio = gio
+        self.glib = glib
+        self.desktop_entry = desktop_entry
+
+    def entry(self, app_id):
+        return self.desktop_entry.new(app_id)
+
+    def options(self):
+        entries = [
+            {'value': entry.get_id(), 'label': entry.get_display_name()}
+            for entry in self.gio.AppInfo.get_all()
+            if isinstance(entry, self.desktop_entry) and entry.get_id() and entry.should_show()
+            and not entry.get_boolean('Terminal')
+        ]
+        return sorted(entries, key=lambda item: (item['label'].casefold(), item['value']))
+
+    def launch(self, entry, background, started):
+        context = self.gio.AppLaunchContext()
+        if background:
+            context.unsetenv('XDG_ACTIVATION_TOKEN')
+            context.unsetenv('DESKTOP_STARTUP_ID')
+        flags = self.glib.SpawnFlags.STDOUT_TO_DEV_NULL | self.glib.SpawnFlags.STDERR_TO_DEV_NULL
+        try:
+            launched = entry.launch_uris_as_manager([], context, flags, None, None,
+                                                    lambda _entry, pid, *_: started(pid), None)
+        except self.glib.Error as error:
+            raise Failure(f'Linux could not launch the selected desktop entry. {error.message}') from error
+        if not launched:
+            raise Failure('Linux could not launch the selected desktop entry.')
+
+
 class Desktop:
     def __init__(self, atspi, x11=None, start=process_start, executable=process_executable, name=process_name,
-                 launch=subprocess.Popen, context=None):
+                 launch=subprocess.Popen, context=None, launchers=None, atspi_error=None):
         self.ax = atspi
         self.x11 = x11
         self.context = context
@@ -94,6 +127,8 @@ class Desktop:
         self.executable = executable
         self.process_name = name
         self.launch_process = launch
+        self.launchers = launchers
+        self.atspi_error = atspi_error
         self.apps = {}
         self.children = {}
         self.next_tab = 0
@@ -106,6 +141,8 @@ class Desktop:
 
     def roots(self):
         self.check_deadline()
+        if self.atspi_error:
+            raise Failure(self.atspi_error)
         if self.context:
             for _ in range(64):
                 if not self.context.iteration(False):
@@ -163,7 +200,7 @@ class Desktop:
                 current.root = root
                 current.windows.clear()
             return current
-        title = self.titled(root) or self.process_name(pid) or app_id
+        title = (self.titled(root) if root is not None else None) or self.process_name(pid) or app_id
         app = Application(app_id, pid, started, title, root, owned)
         self.apps[pid] = app
         return app
@@ -172,10 +209,16 @@ class Desktop:
         app_id = params.get('appId')
         if not isinstance(app_id, str) or not app_id or len(app_id) > 256 or '\0' in app_id or (
                 '/' in app_id and not os.path.isabs(app_id)):
-            raise Failure('Use an executable name, absolute executable path, or pid:<number>.')
+            raise Failure('Use a .desktop ID, executable name, absolute executable path, or pid:<number>.')
         if app_id.startswith('pid:') and (not app_id[4:].isascii() or not app_id[4:].isdigit()):
             raise Failure('Use pid:<number> to select a running Linux App.')
-        matching = [(root, pid, start) for root, pid, start in self.roots() if self.process_matches(app_id, pid)]
+        attaching = params.get('operation') == 'attach' or app_id.startswith('pid:')
+        if app_id.endswith('.desktop') and not os.path.isabs(app_id):
+            if attaching:
+                raise Failure('Use the App picker or pid:<number> to attach to an accessible Linux App.')
+            return self.launch_entry(app_id, params.get('background') is not False)
+        roots = list(self.roots()) if attaching else self.launch_roots()
+        matching = [(root, pid, start) for root, pid, start in roots if self.process_matches(app_id, pid)]
         if len(matching) > 1:
             raise Failure('More than one Linux App matches. Select a running App by pid:<number>.')
         if matching:
@@ -186,8 +229,8 @@ class Desktop:
                 if self.x11 and len(windows) == 1:
                     self.x11.activate(pid, self.titled(windows[0].node), self.bounds(windows[0].node))
             return self.public_app(app)
-        if params.get('operation') == 'attach' or app_id.startswith('pid:'):
-            raise Failure('No running App with an AT-SPI root matches this identifier.')
+        if attaching:
+            raise Failure('No accessible Linux App matches this identifier in the current desktop session.')
         executable = shutil.which(app_id)
         if not executable or not os.path.isfile(executable):
             raise Failure('No executable matched. Supply its name on PATH or an absolute executable path.')
@@ -203,22 +246,72 @@ class Desktop:
         except OSError as error:
             raise Failure('Linux could not start the selected executable.') from error
         self.children[child.pid] = child
-        started = self.process_start(child.pid)
+        return self.confirm_launch(app_id, {child.pid: self.process_start(child.pid)}, child=child)
+
+    def launch_entry(self, app_id, background):
+        if not self.launchers:
+            raise Failure('The system Python GIO desktop launcher is unavailable.')
+        if not (os.environ.get('DISPLAY') or os.environ.get('WAYLAND_DISPLAY')):
+            raise Failure('Start Mearl in the logged-in user’s graphical session to launch a desktop entry.')
+        entry = self.launchers.entry(app_id)
+        if entry is None:
+            raise Failure('No installed desktop entry matches this ID. Use the Linux App picker to find its ID.')
+        if entry.get_boolean('Terminal'):
+            raise Failure('Select a desktop entry for a graphical App that does not require a terminal.')
+        candidates = {}
+
+        def started(pid):
+            candidates[pid] = self.process_start(pid)
+
+        self.check_deadline()
+        self.launchers.launch(entry, background, started)
+        return self.confirm_launch(app_id, candidates, title=entry.get_display_name())
+
+    def launch_roots(self):
+        try:
+            return list(self.roots())
+        except (Failure, *remote_errors):
+            return []
+
+    def confirm_launch(self, app_id, candidates, title=None, child=None):
         wait_until = min(now_ms() + 6000, self.deadline or float('inf'))
-        while now_ms() < wait_until and child.poll() is None and started:
-            for root, pid, identity in self.roots():
-                if pid == child.pid and identity == started:
+        while now_ms() < wait_until and candidates:
+            for root, pid, identity in self.launch_roots():
+                if candidates.get(pid) == identity:
                     return self.public_app(self.attach(app_id, root, pid, identity, owned=True))
+            if not any(start and self.process_start(pid) == start for pid, start in candidates.items()):
+                break
+            if self.atspi_error:
+                break
             time.sleep(0.12)
-        raise Failure('The executable started, but its AT-SPI App was not confirmed. Open the App picker before retrying.', False)
+        running = [(pid, start) for pid, start in candidates.items() if start and self.process_start(pid) == start]
+        if len(running) == 1:
+            pid, start = running[0]
+            app = self.attach(app_id, None, pid, start, owned=True)
+            if title:
+                app.title = title
+            return self.public_app(app)
+        if child is not None and (status := child.poll()) not in (None, 0):
+            raise Failure(f'The launcher exited with status {status} before Mearl could identify the App.', False)
+        raise Failure(
+            'The launch request was sent, but Mearl could not identify the resulting App. '
+            'Check the existing browser connection or the desktop App picker before retrying.', False)
 
     def public_app(self, app):
         physical = bool(self.x11 and self.x11.input_available)
-        return {'appId': app.id, 'title': app.title, 'pid': app.pid, 'started': app.started, 'owned': app.owned,
-                'screenshot': bool(self.x11 and self.x11.capture_available),
-                'unavailable': [] if physical else ['page_press', 'page_drag']}
+        result = {'appId': app.id, 'title': app.title, 'pid': app.pid, 'started': app.started, 'owned': app.owned,
+                  'screenshot': bool(self.x11 and self.x11.capture_available),
+                  'unavailable': [] if physical else ['page_press', 'page_drag']}
+        if app.root is None:
+            hint = self.atspi_error or 'For native control, check the desktop App picker.'
+            result['accessibilityMessage'] = (
+                'The process is running, but Mearl could not attach with AT-SPI. '
+                f'For a browser, check browser_list for its extension connection. {hint}')
+        return result
 
-    def app_options(self):
+    def app_options(self, operation):
+        if operation == 'launch':
+            return self.launchers.options() if self.launchers else []
         return sorted(
             ({'value': f'pid:{pid}', 'label': f'{self.titled(root) or self.process_name(pid) or "App"} · {pid}'}
              for root, pid, _ in self.roots()), key=lambda entry: entry['label'].casefold(),
@@ -228,7 +321,9 @@ class Desktop:
         app = self.apps.get(params.get('pid'))
         if app is None or app.started != params.get('started') or app.id != params.get('appId') or (
                 self.process_start(app.pid) != app.started):
-            raise Failure('The Linux App is no longer attached. Run browser_manage launch again.')
+            raise Failure('The Linux App is no longer attached. Check the desktop App picker.')
+        if app.root is None:
+            raise Failure('This Linux App has no AT-SPI attachment. Use browser_manage attach to connect.')
         return app
 
     def windows(self, app):
@@ -530,7 +625,7 @@ class Desktop:
         if cmd == 'open':
             return self.open(params)
         if cmd == 'apps':
-            return self.app_options()
+            return self.app_options(params.get('operation'))
         if cmd == 'alive':
             return [app.pid for candidate in params.get('apps', [])
                     if (app := self.apps.get(candidate.get('pid'))) is not None
@@ -622,17 +717,33 @@ def main():
     failure = None
     try:
         import gi
-        gi.require_version('Atspi', '2.0')
-        from gi.repository import Atspi, GLib
+        from gi.repository import Gio, GLib
         remote_errors += (GLib.Error,)
-        if Atspi.init() not in (0, 1):
-            raise RuntimeError('AT-SPI could not initialize')
-        Atspi.set_timeout(1200, 4000)
-        desktop = Desktop(Atspi, X11.open(), context=GLib.MainContext.default())
     except (ImportError, ValueError):
-        failure = 'Install the system Python GObject bindings and the Atspi 2.0 introspection package.'
-    except remote_errors:
-        failure = 'Start Mearl from the logged-in Linux desktop with its D-Bus and AT-SPI sessions available.'
+        failure = 'Install the system Python GObject bindings.'
+    if not failure:
+        try:
+            gi.require_version('GioUnix', '2.0')
+            from gi.repository import GioUnix
+            desktop_entry = GioUnix.DesktopAppInfo
+        except (ImportError, ValueError):
+            desktop_entry = getattr(Gio, 'DesktopAppInfo', None)
+        launchers = DesktopLaunchers(Gio, GLib, desktop_entry) if desktop_entry is not None else None
+        atspi = None
+        atspi_error = None
+        try:
+            gi.require_version('Atspi', '2.0')
+            from gi.repository import Atspi
+            if Atspi.init() not in (0, 1):
+                raise RuntimeError('AT-SPI could not initialize')
+            Atspi.set_timeout(1200, 4000)
+            atspi = Atspi
+        except (ImportError, ValueError):
+            atspi_error = 'Install the AT-SPI 2.0 introspection package to attach to Linux Apps.'
+        except remote_errors:
+            atspi_error = 'Start Mearl in the logged-in Linux desktop with its D-Bus and AT-SPI sessions available.'
+        desktop = Desktop(atspi, X11.open(), context=GLib.MainContext.default(), launchers=launchers,
+                          atspi_error=atspi_error)
     for line in sys.stdin:
         try:
             request = json.loads(line)

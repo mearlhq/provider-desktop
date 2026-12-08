@@ -23,7 +23,7 @@ const platform = process.platform === 'linux' ? 'linux' : process.platform === '
 const appLabel = { macos: 'macOS App', windows: 'Windows App', linux: 'Linux App' }[platform];
 const idPrefix = { macos: 'mac', windows: 'win', linux: 'linux' }[platform];
 const appIdentifier = { macos: 'Bundle ID or pid:<number>', windows: 'Executable name or path',
-  linux: 'Executable name, absolute path or pid:<number>' }[platform];
+  linux: 'Desktop entry ID, executable name, absolute path or pid:<number>' }[platform];
 
 interface App {
   appId: string;
@@ -33,6 +33,7 @@ interface App {
   owned: boolean;
   screenshot: boolean;
   unavailable?: ProviderAction[];
+  accessibilityMessage?: string;
 }
 
 const entries = new Map<string, { app: App; browser: ProviderBrowser }>();
@@ -204,18 +205,24 @@ function openApp(operation: BrowserProviderOpenOperation, { appId, background }:
       throw new Error('Use browser_manage attach to select a running process by PID.');
     const app = await native().request<App>('open', { appId, operation, background }, deadline);
     const existing = [...entries.values()].find(entry => entry.app.pid === app.pid && entry.app.started === app.started);
-    if (existing) return existing.browser;
-    const key = createHash('sha256').update(`${process.pid}\0${++attachment}\0${app.appId}\0${app.pid}\0${app.started}`).digest('hex').slice(0, 20);
-    const browserId = `${idPrefix}:${key}`;
+    if (existing && existing.app.accessibilityMessage === app.accessibilityMessage) return existing.browser;
+    let browserId = existing?.browser.browserId;
+    if (!browserId) {
+      const key = createHash('sha256').update(`${process.pid}\0${++attachment}\0${app.appId}\0${app.pid}\0${app.started}`).digest('hex').slice(0, 20);
+      browserId = `${idPrefix}:${key}`;
+    }
+    const connected = !app.accessibilityMessage;
     const supported = actions.filter(action => !app.unavailable?.includes(action));
     const browser: ProviderBrowser = {
-      browserId, name: app.title, status: 'connected', persistence: 'ephemeral',
-      ownership: app.owned ? 'owned' : 'attached', operations: app.owned ? ['close', 'detach'] : ['detach'],
-      control: { kind: 'provider', capabilities: {
+      browserId, name: app.title, status: connected ? 'connected' : 'running_disconnected', persistence: 'ephemeral',
+      ownership: app.owned ? 'owned' : 'attached', operations: app.owned && connected ? ['close', 'detach'] : ['detach'],
+      control: connected ? { kind: 'provider', capabilities: {
         actions: app.screenshot ? [...supported, 'page_screenshot'] : supported,
         screenshot: app.screenshot ? 'native' : 'none',
-      } },
-      details: { platform, appId: app.appId },
+      } } : { kind: 'none' },
+      details: { platform, appId: app.appId,
+        ...(app.accessibilityMessage && { pid: app.pid, accessibilityMessage: app.accessibilityMessage }),
+      },
     };
     entries.set(browserId, { app, browser });
     publish();
