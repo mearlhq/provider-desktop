@@ -9,20 +9,9 @@ permissions:
 
 jobs:
   package:
-    runs-on: macos-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: pnpm/action-setup@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '24'
-          cache: pnpm
-      - run: pnpm install --frozen-lockfile --ignore-scripts
-      - run: pnpm typecheck
-      - run: npm pack
-      - run: |
-          version=$(node -p 'require("./package.json").version')
-          node tests/verify-package.mjs "mearl-provider-desktop-$version.tgz"
+    uses: mearlhq/.github/.github/workflows/provider-package.yml@b6b3da14ebbf5baf1b5197e80b9166bbadd6a476
+    with:
+      profile: desktop
   windows-build:
     runs-on: windows-latest
     steps:
