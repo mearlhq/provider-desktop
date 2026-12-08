@@ -51,9 +51,23 @@ mearl browser_list --connector '<connector>'
 
 自绘控件的结构化覆盖取决于 App 提供的无障碍信息。Windows 后端、Intel Mac 和 macOS 新用户首次授权仍待实际设备验证。
 
+### macOS 后台按键
+
+在 `launch` 或 `attach` 时设置 `providerOptions.backgroundKeyboard: true`，使该实例的 `page_press` 使用后台键盘输入。该选项与控制启动行为的 `background` 独立。修改已接入实例的选项前，先 `detach`。
+
+```sh
+mearl browser_manage --local --payload '{"operation":"attach","provider":"desktop","providerOptions":{"appId":"com.apple.TextEdit","backgroundKeyboard":true}}'
+mearl tab_list --browser '<browserId>'
+mearl page_press --browser '<browserId>' --payload '{"tabId":1,"key":"a","modifiers":["Shift"],"observe":false}'
+```
+
+Provider 会核验 `tabId` 对应的窗口。当后台 App 需要在自己的窗口之间切换键盘焦点时，Provider 会先验证切换，再发送按键，随后恢复原窗口。目标无法确认、窗口已最小化，或切换会涉及当前前台 App 的其他窗口时，操作会在发送前失败。此模式没有前台回退。`dispatchMode: "backgroundKeyboard"` 表示按键事件已通过 Quartz 向目标进程派发。App 异步处理这些事件，实际效果请通过窗口状态核验。
+
 ## 从源码构建
 
 在安装 Swift 命令行工具的 Mac 上运行 `pnpm install --frozen-lockfile` 和 `npm pack`。打包会编译并签入两个 macOS 架构，保留 helper 的可执行权限，并将 Windows 和 Linux helper 放进同一归档。用 `node tests/verify-package.mjs <归档路径>` 验证文件、架构和本地签名。Windows 和 Linux 上可运行 `pnpm build` 生成本机产物，再运行 `npm pack --ignore-scripts` 打包本机使用的归档。
+
+构建后，在已授予辅助功能权限的 macOS 图形会话中运行 `node tests/verify-background-keyboard.mjs`，验证双窗口的后台按键路由。测试会临时打开两个测试 App。
 
 macOS helper 使用临时签名。受管 Mac 的签名和分发策略需在目标环境验证。
 

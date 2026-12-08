@@ -32,6 +32,7 @@ interface App {
   title: string;
   owned: boolean;
   screenshot: boolean;
+  backgroundKeyboard?: boolean;
   unavailable?: ProviderAction[];
   accessibilityMessage?: string;
 }
@@ -197,13 +198,15 @@ async function invoke(request: ProviderActionContext): Promise<unknown> {
   }
 }
 
-function openApp(operation: BrowserProviderOpenOperation, { appId, background }: JsonObject, { deadline }: ProviderContext) {
+function openApp(operation: BrowserProviderOpenOperation, { appId, background, backgroundKeyboard }: JsonObject, { deadline }: ProviderContext) {
   return serialize(async () => {
+    if (backgroundKeyboard !== undefined && (platform !== 'macos' || typeof backgroundKeyboard !== 'boolean'))
+      throw new Error('backgroundKeyboard is a boolean option for macOS Desktop apps.');
     if (operation === 'attach' && background !== undefined)
       throw new Error('background is only available for browser_manage launch.');
     if (operation === 'launch' && typeof appId === 'string' && appId.startsWith('pid:'))
       throw new Error('Use browser_manage attach to select a running process by PID.');
-    const app = await native().request<App>('open', { appId, operation, background }, deadline);
+    const app = await native().request<App>('open', { appId, operation, background, backgroundKeyboard }, deadline);
     const existing = [...entries.values()].find(entry => entry.app.pid === app.pid && entry.app.started === app.started);
     if (existing && existing.app.accessibilityMessage === app.accessibilityMessage) return existing.browser;
     let browserId = existing?.browser.browserId;
@@ -221,6 +224,7 @@ function openApp(operation: BrowserProviderOpenOperation, { appId, background }:
         screenshot: app.screenshot ? 'native' : 'none',
       } } : { kind: 'none' },
       details: { platform, appId: app.appId,
+        ...(app.backgroundKeyboard && { backgroundKeyboard: true }),
         ...(app.accessibilityMessage && { pid: app.pid, accessibilityMessage: app.accessibilityMessage }),
       },
     };
@@ -234,8 +238,10 @@ const server = createProviderServer({ definition: {
   descriptor: { providerId, name, protocolVersion, version }, browserType, listBrowsers: list,
   getLaunchForm: async ({ variant }) => {
     const form = browserType.launchForm!;
-    const appId = form.inputSchema.properties.appId as ProviderStringSchema;
-    const manual = { ...form.inputSchema, properties: { ...form.inputSchema.properties, appId: {
+    const { backgroundKeyboard, ...properties } = form.inputSchema.properties;
+    const keyboardOptions: typeof properties = platform === 'macos' ? { backgroundKeyboard } : {};
+    const appId = properties.appId as ProviderStringSchema;
+    const manual = { ...form.inputSchema, properties: { ...properties, ...keyboardOptions, appId: {
       ...appId, title: appIdentifier,
     } } };
     const operation = variant === 'attach' ? 'attach' : 'launch';
@@ -245,7 +251,7 @@ const server = createProviderServer({ definition: {
     const picker = { ...manual, properties: { ...manual.properties, appId: {
       ...manual.properties.appId, title: 'App', ...(selectable.length ? { options: selectable } : {}),
     } } };
-    const attachForm = { ...picker, properties: { appId: picker.properties.appId } };
+    const attachForm = { ...picker, properties: { appId: picker.properties.appId, ...keyboardOptions } };
     const selected = operation === 'attach' ? 'attach' : variant === 'manual' || !selectable.length ? 'manual' : 'app-picker';
     return { ...form, operation, variant: selected, dynamicFields: ['appId'],
       inputSchema: selected === 'attach' ? attachForm : selected === 'manual' ? manual : picker,

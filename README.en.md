@@ -51,9 +51,23 @@ Launch returns `running_disconnected` when the process is still running and AT-S
 
 Structured action coverage depends on the app's accessibility implementation. Windows, Intel Macs, and first-run permission prompts on a fresh macOS account still need device verification.
 
+### Background keystrokes on macOS
+
+Set `providerOptions.backgroundKeyboard: true` on `launch` or `attach` to send `page_press` keystrokes in the background for that attachment. The `background` option controls launch separately. Detach before changing the keyboard option for an attached app.
+
+```sh
+mearl browser_manage --local --payload '{"operation":"attach","provider":"desktop","providerOptions":{"appId":"com.apple.TextEdit","backgroundKeyboard":true}}'
+mearl tab_list --browser '<browserId>'
+mearl page_press --browser '<browserId>' --payload '{"tabId":1,"key":"a","modifiers":["Shift"],"observe":false}'
+```
+
+The provider verifies the window identified by `tabId`. If a background app needs to switch its own keyboard window, the provider verifies the switch, sends the keystroke, and restores the previous window. It fails before dispatch if the window cannot be confirmed, is minimized, or would require switching windows in the foreground app. Background dispatch never falls back to foreground input. `dispatchMode: "backgroundKeyboard"` reports that the events were posted to the target process. The app handles those events asynchronously. Check the window state to verify their effect.
+
 ## Building the archive
 
 Run `pnpm install --frozen-lockfile` and `npm pack` on a Mac with the Swift command-line tools. The pack step builds both macOS architectures, preserves the helper's execute permissions, and includes the Windows and Linux helpers. Run `node tests/verify-package.mjs <archive>` to check the files, architectures, and macOS signature. On Windows and Linux, run `pnpm build` and then `npm pack --ignore-scripts` to create an archive for use on that platform.
+
+After building, run `node tests/verify-background-keyboard.mjs` in a macOS desktop session with Accessibility permission to verify routing between two windows. The test temporarily opens two fixture apps.
 
 The macOS helper is ad hoc signed. Verify managed-device distribution policies in the target environment.
 

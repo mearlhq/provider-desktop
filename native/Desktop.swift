@@ -65,7 +65,7 @@ private final class Window {
 @MainActor
 private final class Desktop {
     private var windows: [pid_t: [Window]] = [:]
-    private var attached: [pid_t: (app: NSRunningApplication, started: String)] = [:]
+    private var attached: [pid_t: (app: NSRunningApplication, started: String, backgroundKeyboard: Bool)] = [:]
     private let preview = DesktopPreview()
     private var nextTab = 0
     private var nextRef = 0
@@ -97,6 +97,7 @@ private final class Desktop {
         try requireAX()
         guard let appId = params["appId"] as? String, !appId.isEmpty else { throw Failure(message: "Supply appId.") }
         let background = params["background"] as? Bool != false
+        let backgroundKeyboard = params["backgroundKeyboard"] as? Bool
         if !background { try requireActionsResumed() }
         if appId.hasPrefix("pid:") {
             let value = appId.dropFirst(4)
@@ -106,7 +107,7 @@ private final class Desktop {
             guard let app = NSRunningApplication(processIdentifier: pid), processStart(pid) != nil, !app.isTerminated else {
                 throw Failure(message: "No running macOS App in this user session matches that PID.")
             }
-            return try attach(app, owned: false, activate: !background)
+            return try attach(app, owned: false, activate: !background, backgroundKeyboard: backgroundKeyboard)
         }
         let existing = NSRunningApplication.runningApplications(withBundleIdentifier: appId)
             .filter { !$0.isTerminated && processStart($0.processIdentifier) != nil }
@@ -115,7 +116,7 @@ private final class Desktop {
             throw Failure(message: "Multiple macOS Apps use this bundle ID. Select one in the App picker or use \(choices).")
         }
         if let app = existing.first {
-            return try attach(app, owned: false, activate: !background)
+            return try attach(app, owned: false, activate: !background, backgroundKeyboard: backgroundKeyboard)
         }
         if params["operation"] as? String == "attach" { throw Failure(message: "The requested App is not running.") }
         try requireActionsResumed()
@@ -132,21 +133,28 @@ private final class Desktop {
         guard app.bundleIdentifier == appId else {
             throw Failure(message: "macOS opened a different App than requested.", precondition: false)
         }
-        return try attach(app, owned: date >= startedAt)
+        return try attach(app, owned: date >= startedAt, backgroundKeyboard: backgroundKeyboard)
     }
 
-    private func attach(_ app: NSRunningApplication, owned: Bool, activate: Bool = false) throws -> [String: Any] {
+    private func attach(_ app: NSRunningApplication, owned: Bool, activate: Bool = false,
+                        backgroundKeyboard: Bool? = nil) throws -> [String: Any] {
         let pid = app.processIdentifier
         guard !app.isTerminated, let started = processStart(pid) else {
             throw Failure(message: "macOS did not provide a stable identity for this App.", precondition: !owned)
         }
         if let entry = attached[pid], entry.started != started { forget(pid) }
-        attached[pid] = (app, started)
+        let previous = attached[pid]?.backgroundKeyboard
+        let usesBackgroundKeyboard = backgroundKeyboard ?? previous ?? false
+        if let previous, previous != usesBackgroundKeyboard {
+            throw Failure(message: "Detach this Desktop app before changing backgroundKeyboard.")
+        }
+        attached[pid] = (app, started, usesBackgroundKeyboard)
         if activate && !app.isActive { _ = app.activate() }
         if preview.targetPID != pid { follow(app, tab: windows[pid]?.first) }
         let appId = appIdentifier(app)
         return ["appId": appId, "pid": pid, "started": started,
-                "title": app.localizedName ?? appId, "owned": owned, "screenshot": CGPreflightScreenCaptureAccess()]
+                "title": app.localizedName ?? appId, "owned": owned, "screenshot": CGPreflightScreenCaptureAccess(),
+                "backgroundKeyboard": usesBackgroundKeyboard]
     }
 
     private func forget(_ pid: pid_t) {
@@ -608,11 +616,115 @@ private final class Desktop {
         throw Failure(message: "macOS could not focus the target window. Bring that window to the foreground and retry.")
     }
 
+    private func keyboardFocusPID() -> pid_t? {
+        guard let focused = elementAttribute(AXUIElementCreateSystemWide(), kAXFocusedApplicationAttribute) else { return nil }
+        var pid: pid_t = 0
+        return AXUIElementGetPid(focused, &pid) == .success && pid > 0 ? pid : nil
+    }
+
+    private func canSetMainWindow(_ window: AXUIElement) -> Bool {
+        var settable: DarwinBoolean = false
+        return AXUIElementIsAttributeSettable(window, kAXMainAttribute as CFString, &settable) == .success && settable.boolValue
+    }
+
+    private func waitForKeyboardWindow(_ root: AXUIElement, _ window: AXUIElement, deadline: Double? = nil) async throws -> Bool {
+        for _ in 0..<12 {
+            try checkActionDeadline(deadline)
+            if elementAttribute(root, kAXFocusedWindowAttribute).map({ CFEqual($0, window) }) == true { return true }
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        return false
+    }
+
+    private func restoreKeyboardWindow(_ app: NSRunningApplication, _ root: AXUIElement,
+                                       from target: AXUIElement, to previous: AXUIElement) async -> Bool {
+        if app.isTerminated { return true }
+        guard let current = elementAttribute(root, kAXFocusedWindowAttribute) else { return false }
+        if CFEqual(current, previous) { return true }
+        guard CFEqual(current, target),
+              let focusedPID = keyboardFocusPID(), focusedPID != app.processIdentifier,
+              NSWorkspace.shared.frontmostApplication?.processIdentifier != app.processIdentifier, !app.isActive,
+              AXUIElementSetAttributeValue(previous, kAXMainAttribute as CFString, kCFBooleanTrue) == .success else { return false }
+        return (try? await waitForKeyboardWindow(root, previous)) == true
+    }
+
+    private func postBackgroundKey(_ app: NSRunningApplication, _ window: Window, down: CGEvent, up: CGEvent,
+                                   deadline: Double?) async throws -> [String: Any] {
+        let pid = app.processIdentifier
+        let root = AXUIElementCreateApplication(pid)
+        guard CGPreflightPostEventAccess() else { throw Failure(message: "Allow the Mearl host to post macOS input events.") }
+        guard !app.isTerminated, attribute(window.element, kAXMinimizedAttribute) as? Bool != true,
+              let foreground = NSWorkspace.shared.frontmostApplication?.processIdentifier,
+              let focusedPID = keyboardFocusPID(),
+              let previous = elementAttribute(root, kAXFocusedWindowAttribute) else {
+            throw Failure(message: "Background keyboard input requires a non-minimized target and verifiable keyboard focus.")
+        }
+        let switchesWindow = !CFEqual(previous, window.element)
+        if switchesWindow {
+            guard foreground != pid, focusedPID != pid, !app.isActive else {
+                throw Failure(message: "Background keyboard input cannot switch windows in the foreground app.")
+            }
+            guard canSetMainWindow(window.element), canSetMainWindow(previous) else {
+                throw Failure(message: "This macOS app does not expose a reversible background window switch.")
+            }
+        }
+        try checkActionDeadline(deadline)
+        try requireActionsResumed()
+
+        var dispatchError: Error?
+        do {
+            if switchesWindow {
+                guard !app.isActive, NSWorkspace.shared.frontmostApplication?.processIdentifier == foreground,
+                      keyboardFocusPID() == focusedPID else {
+                    throw Failure(message: "Keyboard focus changed before the requested background window switch.")
+                }
+                guard AXUIElementSetAttributeValue(window.element, kAXMainAttribute as CFString, kCFBooleanTrue) == .success,
+                      try await waitForKeyboardWindow(root, window.element, deadline: deadline) else {
+                    throw Failure(message: "macOS could not switch keyboard focus to the requested background window.")
+                }
+            }
+            let responderWindow = elementAttribute(root, kAXFocusedUIElementAttribute).flatMap { elementAttribute($0, kAXWindowAttribute) }
+            guard !app.isTerminated, NSWorkspace.shared.frontmostApplication?.processIdentifier == foreground,
+                  keyboardFocusPID() == focusedPID,
+                  elementAttribute(root, kAXFocusedWindowAttribute).map({ CFEqual($0, window.element) }) == true,
+                  responderWindow.map({ CFEqual($0, window.element) }) != false else {
+                throw Failure(message: "Keyboard focus changed before dispatch to the requested macOS window.")
+            }
+            try checkActionDeadline(deadline)
+            try requireActionsResumed()
+            window.capture = nil
+            down.postToPid(pid)
+            up.postToPid(pid)
+        } catch {
+            dispatchError = error
+        }
+
+        if dispatchError == nil {
+            // Give the asynchronous key events time to reach the target before changing its focus again.
+            // The AX round trip during restoration also waits on the app's UI thread.
+            try? await Task.sleep(for: .milliseconds(100))
+        }
+        if switchesWindow {
+            if !(await restoreKeyboardWindow(app, root, from: window.element, to: previous)) {
+                let message = "The original keyboard window could not be restored. Check the app before retrying."
+                if dispatchError != nil { throw Failure(message: "No background key was posted. \(message)") }
+                throw Failure(message: "The background key was posted. \(message)", precondition: false)
+            }
+        }
+        if let dispatchError { throw dispatchError }
+        if (foreground != pid && NSWorkspace.shared.frontmostApplication?.processIdentifier == pid) ||
+           (focusedPID != pid && keyboardFocusPID() == pid) {
+            throw Failure(message: "The background key was posted and the target app took focus. Check the app before retrying.", precondition: false)
+        }
+        return ["pressed": true, "dispatchMode": "backgroundKeyboard"]
+    }
+
     private func pressKey(_ app: NSRunningApplication, _ window: Window, _ params: [String: Any],
                           deadline: Double?) async throws -> [String: Any] {
         let key = (params["key"] as? String ?? "").lowercased()
         let modifiers = params["modifiers"] as? [String] ?? []
-        if modifiers.isEmpty && params["pressMode"] as? String != "keyboard",
+        let backgroundKeyboard = attached[app.processIdentifier]?.backgroundKeyboard == true
+        if !backgroundKeyboard, modifiers.isEmpty, params["pressMode"] as? String != "keyboard",
            let action = ["enter": kAXConfirmAction, "return": kAXConfirmAction,
                          "escape": kAXCancelAction, "esc": kAXCancelAction][key] {
             let root = AXUIElementCreateApplication(app.processIdentifier)
@@ -647,10 +759,11 @@ private final class Desktop {
               let up = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: false) else {
             throw Failure(message: "Unsupported macOS key.")
         }
-        try await ensureForeground(app, window, deadline: deadline)
-        window.capture = nil
         down.flags = combined
         up.flags = combined
+        if backgroundKeyboard { return try await postBackgroundKey(app, window, down: down, up: up, deadline: deadline) }
+        try await ensureForeground(app, window, deadline: deadline)
+        window.capture = nil
         down.post(tap: .cghidEventTap)
         up.post(tap: .cghidEventTap)
         return ["pressed": true, "dispatchMode": "keyboard"]
