@@ -98,19 +98,22 @@ class DesktopLaunchers:
             {'value': entry.get_id(), 'label': entry.get_display_name()}
             for entry in self.gio.AppInfo.get_all()
             if isinstance(entry, self.desktop_entry) and entry.get_id() and entry.should_show()
-            and not entry.get_boolean('Terminal')
+            and not self.desktop_entry.get_boolean(entry, 'Terminal')
         ]
         return sorted(entries, key=lambda item: (item['label'].casefold(), item['value']))
 
     def launch(self, entry, background, started):
+        if self.desktop_entry.get_boolean(entry, 'Terminal'):
+            raise Failure('Select a desktop entry for a graphical App that does not require a terminal.')
         context = self.gio.AppLaunchContext()
         if background:
             context.unsetenv('XDG_ACTIVATION_TOKEN')
             context.unsetenv('DESKTOP_STARTUP_ID')
         flags = self.glib.SpawnFlags.STDOUT_TO_DEV_NULL | self.glib.SpawnFlags.STDERR_TO_DEV_NULL
         try:
-            launched = entry.launch_uris_as_manager([], context, flags, None, None,
-                                                    lambda _entry, pid, *_: started(pid), None)
+            # Older GioUnix typelibs expose these calls as functions taking the entry explicitly.
+            launched = self.desktop_entry.launch_uris_as_manager(entry, [], context, flags, None, None,
+                                                                 lambda _entry, pid, *_: started(pid), None)
         except self.glib.Error as error:
             raise Failure(f'Linux could not launch the selected desktop entry. {error.message}') from error
         if not launched:
@@ -256,8 +259,6 @@ class Desktop:
         entry = self.launchers.entry(app_id)
         if entry is None:
             raise Failure('No installed desktop entry matches this ID. Use the Linux App picker to find its ID.')
-        if entry.get_boolean('Terminal'):
-            raise Failure('Select a desktop entry for a graphical App that does not require a terminal.')
         candidates = {}
 
         def started(pid):

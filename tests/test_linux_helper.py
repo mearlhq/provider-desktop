@@ -162,7 +162,7 @@ class LinuxHelperTests(unittest.TestCase):
     def test_desktop_entry_launch_and_atspi_attachment_are_independent(self):
         self.root.children = [self.other]
         calls = []
-        entry = SimpleNamespace(get_display_name=lambda: 'Example Launcher', get_boolean=lambda _: False)
+        entry = SimpleNamespace(get_display_name=lambda: 'Example Launcher')
         def launch(selected, background, started):
             calls.append((selected, background))
             started(501)
@@ -194,7 +194,7 @@ class LinuxHelperTests(unittest.TestCase):
         def launch(_entry, _background, started):
             started(501)
             self.identities[501] = 'pid-reused'
-        entry = SimpleNamespace(get_display_name=lambda: 'Example Launcher', get_boolean=lambda _: False)
+        entry = SimpleNamespace(get_display_name=lambda: 'Example Launcher')
         self.desktop.launchers = SimpleNamespace(entry=lambda _: entry, launch=launch)
         with patch.dict(os.environ, {'DISPLAY': ':99'}):
             with self.assertRaisesRegex(Failure, 'request was sent') as error:
