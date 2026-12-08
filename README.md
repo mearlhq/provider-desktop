@@ -45,3 +45,5 @@ mearl page_click --browser '<browserId>' --payload '{"tabId":1,"selector":"<快�
 在安装 Swift 命令行工具的 Mac 上运行 `pnpm install --frozen-lockfile` 和 `npm pack`。打包会编译并签入两个 macOS 架构，保留 helper 的可执行权限，并将 Windows 和 Linux helper 放进同一归档。用 `node tests/verify-package.mjs <归档路径>` 验证文件、架构和本地签名。Windows 和 Linux 上可运行 `pnpm build` 生成本机产物，再运行 `npm pack --ignore-scripts` 打包本机使用的归档。
 
 macOS helper 使用临时签名。受管 Mac 的签名和分发策略需在目标环境验证。
+
+源码采用 [Apache-2.0](LICENSE) 许可证。[发布流程](https://github.com/mearlhq/provider-desktop/blob/main/RELEASING.md)。

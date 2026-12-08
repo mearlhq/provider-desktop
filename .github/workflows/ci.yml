@@ -35,16 +35,20 @@ jobs:
       - run: pnpm install --frozen-lockfile --ignore-scripts
       - run: pnpm build
       - name: Verify the Windows helper can handle a request without opening an app
-        shell: powershell
+        shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $helper = Join-Path $PWD 'dist\desktop-helper.ps1'
-          $result = '{"id":1,"command":"alive","params":{"apps":[]}}' | powershell.exe -NoProfile -NonInteractive -Mta -File $helper
-          if ($LASTEXITCODE -ne 0) { throw 'Windows helper exited with an error' }
-          $reply = $result | ConvertFrom-Json
-          if ($reply.id -ne 1 -or $reply.error -or $null -eq $reply.result -or $reply.result.Count -ne 0) {
-            throw 'Windows helper sent an unexpected response'
+          @'
+          import assert from 'node:assert/strict';
+          import { DesktopHelper } from './dist/helper.js';
+          const helper = new DesktopHelper(() => {});
+          try {
+            assert.deepEqual(await helper.request('alive', { apps: [] }), []);
+          } finally {
+            helper.stop();
           }
+          '@ | node --input-type=module
+          if ($LASTEXITCODE -ne 0) { throw 'Windows helper probe failed' }
   linux-desktop:
     runs-on: ubuntu-24.04
     timeout-minutes: 10

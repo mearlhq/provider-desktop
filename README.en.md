@@ -45,3 +45,5 @@ Structured action coverage depends on the app's accessibility implementation. Wi
 Run `pnpm install --frozen-lockfile` and `npm pack` on a Mac with the Swift command-line tools. The pack step builds both macOS architectures, preserves the helper's execute permissions, and includes the Windows and Linux helpers. Run `node tests/verify-package.mjs <archive>` to check the files, architectures, and macOS signature. On Windows and Linux, run `pnpm build` and then `npm pack --ignore-scripts` to create an archive for use on that platform.
 
 The macOS helper is ad hoc signed. Verify managed-device distribution policies in the target environment.
+
+Source code is available under the [Apache-2.0 license](LICENSE). See the [publishing guide](https://github.com/mearlhq/provider-desktop/blob/main/RELEASING.md).
