@@ -1,0 +1,535 @@
+$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+[Console]::InputEncoding = [Text.UTF8Encoding]::new($false)
+[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes, WindowsBase, System.Drawing
+Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+using System.Threading;
+
+public static class MearlWin32 {
+    [StructLayout(LayoutKind.Sequential)] public struct Rect { public int Left, Top, Right, Bottom; }
+    [StructLayout(LayoutKind.Sequential)] public struct Point { public int X, Y; }
+    [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+    [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hwnd);
+    [DllImport("user32.dll")] public static extern IntPtr GetAncestor(IntPtr hwnd, uint flags);
+    [DllImport("user32.dll")] public static extern IntPtr WindowFromPoint(Point point);
+    [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hwnd, out Rect rect);
+    [DllImport("user32.dll")] public static extern bool GetCursorPos(out Point point);
+    [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
+    [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr hwnd, IntPtr dc, uint flags);
+    [DllImport("user32.dll")] private static extern void mouse_event(uint flags, uint x, uint y, uint data, UIntPtr extra);
+    [DllImport("user32.dll")] private static extern void keybd_event(byte key, byte scan, uint flags, UIntPtr extra);
+    [DllImport("user32.dll")] private static extern short GetAsyncKeyState(int key);
+    public static bool ContainsPoint(IntPtr window, int x, int y) {
+        var hit = WindowFromPoint(new Point { X = x, Y = y });
+        return hit == window || GetAncestor(hit, 2) == window;
+    }
+    public static bool Drag(IntPtr window, int x, int y, int endX, int endY, int duration) {
+        if (GetForegroundWindow() != window || !ContainsPoint(window, x, y) ||
+            !ContainsPoint(window, endX, endY) || (GetAsyncKeyState(1) < 0)) return false;
+        if (!SetCursorPos(x, y)) return false;
+        mouse_event(2, 0, 0, 0, UIntPtr.Zero);
+        try {
+            if (duration > 0) {
+                int steps = Math.Max(1, duration / 16);
+                for (int i = 1; i <= steps; i++) {
+                    Thread.Sleep(Math.Max(1, duration / steps));
+                    if (GetForegroundWindow() != window) throw new InvalidOperationException("Target lost focus during the drag.");
+                    var nextX = x + (endX - x) * i / steps;
+                    var nextY = y + (endY - y) * i / steps;
+                    if (!ContainsPoint(window, nextX, nextY))
+                        throw new InvalidOperationException("The drag path became obstructed.");
+                    SetCursorPos(nextX, nextY);
+                }
+            }
+        } finally { mouse_event(4, 0, 0, 0, UIntPtr.Zero); }
+        return true;
+    }
+    public static bool Press(IntPtr window, byte key, byte[] modifiers) {
+        if (GetForegroundWindow() != window || GetAsyncKeyState(16) < 0 || GetAsyncKeyState(17) < 0 ||
+            GetAsyncKeyState(18) < 0 || GetAsyncKeyState(91) < 0 || GetAsyncKeyState(92) < 0) return false;
+        foreach (byte modifier in modifiers) keybd_event(modifier, 0, 0, UIntPtr.Zero);
+        try {
+            keybd_event(key, 0, 0, UIntPtr.Zero);
+            keybd_event(key, 0, 2, UIntPtr.Zero);
+        } finally {
+            for (int i = modifiers.Length - 1; i >= 0; i--) keybd_event(modifiers[i], 0, 2, UIntPtr.Zero);
+        }
+        return true;
+    }
+}
+'@
+[void][MearlWin32]::SetProcessDPIAware()
+
+$script:attached = @{}
+$script:nextTab = 0
+$script:nextRef = 0
+$script:walker = [System.Windows.Automation.TreeWalker]::ControlViewWalker
+
+function Fail([string]$message) {
+    $exception = [InvalidOperationException]::new($message)
+    $exception.Data['precondition'] = $true
+    throw $exception
+}
+
+function Get-TargetProcess($target) {
+    $process = Get-Process -Id $target.processId -ErrorAction SilentlyContinue
+    if ($process -and $process.StartTime.ToUniversalTime().Ticks.ToString() -eq $target.started) { return $process }
+}
+
+function Get-Application($params) {
+    $target = $script:attached[[int]$params.pid]
+    if (!$target -or $target.started -ne $params.started -or !$params.appId -or $target.appId -ne $params.appId -or
+        !(Get-TargetProcess $target)) { Fail 'This Windows App has exited. Reconnect it.' }
+    return $target
+}
+
+function Open-App($params) {
+    $appId = [string]$params.appId
+    if ([string]::IsNullOrWhiteSpace($appId)) { Fail 'Supply an executable name or absolute path.' }
+    $absolute = [IO.Path]::IsPathRooted($appId)
+    if ($absolute -and $appId -notmatch '^[A-Za-z]:[\\/]') { Fail 'Use a local absolute executable path.' }
+    if (!$absolute -and $appId -notmatch '^[\p{L}\p{N}_. -]+$') { Fail 'Supply an executable name or local absolute path.' }
+    $path = if ($absolute) { [IO.Path]::GetFullPath($appId) } else { $null }
+    $name = [IO.Path]::GetFileName($appId)
+    if ($name.EndsWith('.exe', [StringComparison]::OrdinalIgnoreCase)) { $name = $name.Substring(0, $name.Length - 4) }
+    $sessionId = [Diagnostics.Process]::GetCurrentProcess().SessionId
+    $running = @(Get-Process -Name ([System.Management.Automation.WildcardPattern]::Escape($name)) -ErrorAction SilentlyContinue |
+        Where-Object { $_.SessionId -eq $sessionId -and $_.MainWindowHandle -ne 0 -and (!$path -or $_.Path -eq $path) })
+    if ($running.Count -gt 1) { Fail 'Multiple Windows processes match this appId. Use its absolute path to narrow the match.' }
+    $owned = $false
+    if ($running.Count) {
+        $process = $running[0]
+        if ($params.background -eq $false) { [void][MearlWin32]::SetForegroundWindow($process.MainWindowHandle) }
+    }
+    else {
+        if ($params.operation -eq 'attach') { Fail 'No running Windows App with a window matches this appId.' }
+        if (!$path) {
+            $command = Get-Command -Name "$name.exe" -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($command) { $path = $command.Source }
+        }
+        if (!$path -or ![IO.File]::Exists($path) -or [IO.Path]::GetExtension($path) -ne '.exe') {
+            Fail 'No executable matched. Supply the absolute path to the installed .exe.'
+        }
+        $style = if ($params.background -ne $false) { 'Minimized' } else { 'Normal' }
+        $process = Start-Process -FilePath $path -WorkingDirectory ([IO.Path]::GetDirectoryName($path)) -WindowStyle $style -PassThru
+        $owned = $true
+    }
+    $started = $process.StartTime.ToUniversalTime().Ticks.ToString()
+    $current = $script:attached[$process.Id]
+    if ($current -and $current.started -eq $started) { return $current.app }
+    $app = @{ appId = $appId; pid = $process.Id; started = $started; title = $name; owned = $owned; screenshot = $true }
+    $script:attached[$process.Id] = @{
+        processId = $process.Id; started = $started; appId = $appId; windows = @{}; app = $app
+    }
+    return $app
+}
+
+function Get-AppOptions {
+    $sessionId = [Diagnostics.Process]::GetCurrentProcess().SessionId
+    $known = @{}
+    foreach ($process in @(Get-Process | Where-Object { $_.SessionId -eq $sessionId -and $_.MainWindowHandle -ne 0 })) {
+        if ($process.Path -and !$known.ContainsKey($process.Path)) {
+            $known[$process.Path] = @{ value = $process.Path; label = $process.ProcessName }
+        }
+    }
+    return ,@($known.Values | Sort-Object { $_.label })
+}
+
+function Get-Windows($target) {
+    $predicate = [System.Windows.Automation.PropertyCondition]::new(
+        [System.Windows.Automation.AutomationElement]::ProcessIdProperty, $target.processId)
+    $items = [System.Windows.Automation.AutomationElement]::RootElement.FindAll(
+        [System.Windows.Automation.TreeScope]::Children, $predicate)
+    $current = @{}
+    foreach ($element in $items) {
+        $info = $element.Current
+        if ($info.NativeWindowHandle -eq 0 -or $info.ControlType -notin
+            @([System.Windows.Automation.ControlType]::Window, [System.Windows.Automation.ControlType]::Pane)) { continue }
+        $key = $info.NativeWindowHandle.ToString() + ':' + ($element.GetRuntimeId() -join '/')
+        $known = $target.windows[$key]
+        if ($null -eq $known) {
+            $script:nextTab++
+            $known = @{ id = $script:nextTab; refs = @{}; capture = $null; element = $element; hwnd = [IntPtr]$info.NativeWindowHandle }
+        }
+        $known.element = $element
+        $current[$key] = $known
+    }
+    $target.windows = $current
+    return ,@($current.Values | Sort-Object { $_.id })
+}
+
+function Get-Window($target, $tab) {
+    foreach ($window in (Get-Windows $target)) {
+        if ($window.id -eq $tab) { return $window }
+    }
+    Fail 'This Windows window is no longer available. Run tab_list again.'
+}
+
+function Get-Pattern($element, $pattern) {
+    $value = $null
+    if ($element.TryGetCurrentPattern($pattern, [ref]$value)) { return $value }
+}
+
+function Read-Node($element, $window, $state, [int]$depth) {
+    if ($depth -gt $state.depth -or $state.count -ge $state.max) { $state.truncated = $true; return }
+    $info = $element.Current
+    if ($info.NativeWindowHandle -ne 0 -and $info.NativeWindowHandle -ne $window.hwnd.ToInt64() -and
+        [MearlWin32]::GetAncestor([IntPtr]$info.NativeWindowHandle, 2) -ne $window.hwnd) { return }
+    $state.count++
+    $script:nextRef++
+    $ref = '@e' + $script:nextRef
+    $window.refs[$ref] = $element
+    $name = $info.Name
+    $role = $info.ControlType.ProgrammaticName.Split('.')[-1].ToLowerInvariant()
+    if ($role -eq 'edit') { $role = 'textbox' }
+    if ($name.Length -gt 1000) { $name = $name.Substring(0, 1000) }
+    $node = @{ ref = $ref; role = $role; name = [string]$name; disabled = !$info.IsEnabled; focused = $info.HasKeyboardFocus }
+    if (!$info.IsPassword) {
+        $value = Get-Pattern $element ([System.Windows.Automation.ValuePattern]::Pattern)
+        if ($value -and $value.Current.Value) {
+            $raw = $value.Current.Value
+            $node.value = $raw.Substring(0, [Math]::Min($raw.Length, 1000))
+        }
+    }
+    $children = [Collections.Generic.List[object]]::new()
+    for ($child = $script:walker.GetFirstChild($element); $child; $child = $script:walker.GetNextSibling($child)) {
+        try {
+            $nodeChild = Read-Node $child $window $state ($depth + 1)
+            if ($nodeChild) { $children.Add($nodeChild) }
+        } catch [System.Windows.Automation.ElementNotAvailableException] {}
+        if ($state.truncated) { break }
+    }
+    if ($children.Count) { $node.children = $children.ToArray() }
+    return $node
+}
+
+function Within-Window($element, $window) {
+    try {
+        for ($count = 0; $element -and $count -lt 96; $count++) {
+            if ($element.Equals($window.element)) { return $true }
+            $handle = $element.Current.NativeWindowHandle
+            if ($handle -ne 0 -and [MearlWin32]::GetAncestor([IntPtr]$handle, 2) -ne $window.hwnd) { return $false }
+            $element = $script:walker.GetParent($element)
+        }
+    } catch [System.Windows.Automation.ElementNotAvailableException] {}
+    return $false
+}
+
+function Get-Reference($window, $ref) {
+    $element = $window.refs[[string]$ref]
+    if (!$element -or !(Within-Window $element $window)) { Fail 'This Windows control changed. Take a fresh snapshot.' }
+    return $element
+}
+
+function Get-ControlAction($element) {
+    if (!$element.Current.IsEnabled) { return }
+    foreach ($patternId in @(
+        [System.Windows.Automation.InvokePattern]::Pattern,
+        [System.Windows.Automation.SelectionItemPattern]::Pattern,
+        [System.Windows.Automation.TogglePattern]::Pattern,
+        [System.Windows.Automation.ExpandCollapsePattern]::Pattern
+    )) {
+        $pattern = Get-Pattern $element $patternId
+        if ($pattern -is [System.Windows.Automation.ExpandCollapsePattern] -and
+            $pattern.Current.ExpandCollapseState -eq [System.Windows.Automation.ExpandCollapseState]::LeafNode) { continue }
+        if ($pattern) { return $pattern }
+    }
+}
+
+function Invoke-Control($pattern) {
+    if (!$pattern) { Fail 'This Windows control does not expose an enabled invoke, selection, toggle or expand action.' }
+    if ($pattern -is [System.Windows.Automation.InvokePattern]) { $pattern.Invoke(); return }
+    if ($pattern -is [System.Windows.Automation.SelectionItemPattern]) { $pattern.Select(); return }
+    if ($pattern -is [System.Windows.Automation.TogglePattern]) { $pattern.Toggle(); return }
+    if ($pattern -is [System.Windows.Automation.ExpandCollapsePattern]) {
+        if ($pattern.Current.ExpandCollapseState -eq [System.Windows.Automation.ExpandCollapseState]::Expanded) { $pattern.Collapse() }
+        else { $pattern.Expand() }
+    }
+}
+
+function Get-PointAction($point, $window) {
+    $element = $window.element
+    $action = $null
+    $location = [System.Windows.Point]::new($point.x, $point.y)
+    for ($count = 0; $count -lt 64 -and $element; $count++) {
+        $candidate = Get-ControlAction $element
+        if ($candidate) { $action = $candidate }
+        $match = $null
+        for ($child = $script:walker.GetFirstChild($element); $child; $child = $script:walker.GetNextSibling($child)) {
+            $info = $child.Current
+            if ($info.IsOffscreen -or !$info.BoundingRectangle.Contains($location) -or !(Within-Window $child $window)) { continue }
+            if ($match) { return }
+            $match = $child
+        }
+        $element = $match
+    }
+    return $action
+}
+
+function Get-Bounds($window) {
+    $rect = [MearlWin32+Rect]::new()
+    if (![MearlWin32]::GetWindowRect($window.hwnd, [ref]$rect) -or $rect.Right -le $rect.Left -or $rect.Bottom -le $rect.Top) {
+        Fail 'This Windows window has no capture bounds.'
+    }
+    return $rect
+}
+
+function Get-Point($inputPoint, $window) {
+    if ($inputPoint -is [string]) {
+        $info = (Get-Reference $window $inputPoint).Current
+        if ($info.IsOffscreen -or $info.BoundingRectangle.IsEmpty) { Fail 'The referenced Windows control is offscreen.' }
+        $rect = $info.BoundingRectangle
+        return @{ x = [int]($rect.Left + $rect.Width / 2); y = [int]($rect.Top + $rect.Height / 2) }
+    }
+    $rect = Get-Bounds $window
+    $capture = $window.capture
+    if (!$capture -or "$($rect.Left),$($rect.Top),$($rect.Right),$($rect.Bottom)" -ne $capture.key -or
+        $null -eq $inputPoint.x -or $null -eq $inputPoint.y -or $inputPoint.x -lt 0 -or $inputPoint.y -lt 0 -or
+        $inputPoint.x -ge ($rect.Right - $rect.Left) -or $inputPoint.y -ge ($rect.Bottom - $rect.Top)) {
+        Fail 'Take a fresh page_screenshot and supply points within the unchanged Windows window.'
+    }
+    return @{ x = [int]($rect.Left + [Math]::Floor($inputPoint.x)); y = [int]($rect.Top + [Math]::Floor($inputPoint.y)) }
+}
+
+function Read-Screenshot($window) {
+    $rect = Get-Bounds $window
+    $width = $rect.Right - $rect.Left
+    $height = $rect.Bottom - $rect.Top
+    if ($width -gt 8192 -or $height -gt 8192 -or ([long]$width * $height) -gt 20000000) { Fail 'The Windows window is too large to capture.' }
+    $bitmap = [Drawing.Bitmap]::new($width, $height)
+    $stream = [IO.MemoryStream]::new()
+    try {
+        $graphics = [Drawing.Graphics]::FromImage($bitmap)
+        try {
+            $dc = $graphics.GetHdc()
+            try {
+                if (![MearlWin32]::PrintWindow($window.hwnd, $dc, 2)) { Fail 'The Windows App declined window capture.' }
+            } finally { $graphics.ReleaseHdc($dc) }
+        } finally { $graphics.Dispose() }
+        $bitmap.Save($stream, [Drawing.Imaging.ImageFormat]::Png)
+        $bytes = $stream.ToArray()
+        $window.capture = @{ key = "$($rect.Left),$($rect.Top),$($rect.Right),$($rect.Bottom)" }
+        return @{ meta = @{ format = 'png'; width = $width; height = $height; size = $bytes.Length; title = $window.element.Current.Name }
+            data = [Convert]::ToBase64String($bytes) }
+    } finally { $stream.Dispose(); $bitmap.Dispose() }
+}
+
+function Scroll-Window($params, $window) {
+    $id = [System.Windows.Automation.ScrollPattern]::Pattern
+    $element = $window.element
+    if ($params.ref) { $element = Get-Reference $window $params.ref }
+    $pattern = Get-Pattern $element $id
+    if (!$params.ref -and !$pattern) {
+        $predicate = [System.Windows.Automation.PropertyCondition]::new(
+            [System.Windows.Automation.AutomationElement]::IsScrollPatternAvailableProperty, $true)
+        $eligible = @(foreach ($candidate in $element.FindAll([System.Windows.Automation.TreeScope]::Descendants, $predicate)) {
+            $scroll = Get-Pattern $candidate $id
+            if ($scroll -and $scroll.Current.VerticallyScrollable -and (Within-Window $candidate $window)) { $scroll }
+
+        })
+        if ($eligible.Count -gt 1) { Fail 'Multiple scroll areas are available. Use @eN to select one.' }
+        if ($eligible.Count -eq 1) { $pattern = $eligible[0] }
+    } elseif ($params.ref -and $params.containerPolicy -ne 'self') {
+        while ($element -and (!$pattern -or !$pattern.Current.VerticallyScrollable)) {
+            if ($element.Equals($window.element)) { break }
+            $element = $script:walker.GetParent($element)
+            if ($element) { $pattern = Get-Pattern $element $id }
+        }
+    }
+    if (!$pattern -or !$pattern.Current.VerticallyScrollable) { Fail 'No vertical UI Automation scrolling is available for this target.' }
+    $current = $pattern.Current.VerticalScrollPercent
+    $step = [Math]::Min(100, 15 * [double]$params.distance / 400)
+    $next = switch ($params.direction) {
+        'top' { 0 }
+        'bottom' { 100 }
+        'up' { [Math]::Max(0, $current - $step) }
+        'down' { [Math]::Min(100, $current + $step) }
+    }
+    if ($next -ne $current) { $pattern.SetScrollPercent([System.Windows.Automation.ScrollPattern]::NoScroll, $next) }
+    return @{ scrolled = ($next -ne $current); direction = $params.direction }
+}
+
+function Test-Control($params, $window) {
+    $found = $false
+    $pending = [Collections.Generic.Stack[object]]::new()
+    if ($params.ref) {
+        $element = $window.refs[[string]$params.ref]
+        if ($element -and (Within-Window $element $window)) { $pending.Push($element) }
+    } else { $pending.Push($window.element) }
+    $count = 0
+    while ($pending.Count -gt 0 -and ++$count -le 1500) {
+        $element = $pending.Pop()
+        try {
+            $info = $element.Current
+            if (!(Within-Window $element $window)) { continue }
+            $matched = !$params.text
+            if ($params.text) {
+                $values = @([string]$info.Name)
+                if (!$info.IsPassword) {
+                    $value = Get-Pattern $element ([System.Windows.Automation.ValuePattern]::Pattern)
+                    if ($value) { $values += [string]$value.Current.Value }
+                }
+                foreach ($text in $values) {
+                    if (($params.exact -and $text -ceq $params.text) -or
+                        (!$params.exact -and $text.IndexOf($params.text, [StringComparison]::OrdinalIgnoreCase) -ge 0)) {
+                        $matched = $true; break
+                    }
+                }
+            }
+            if ($matched -and ($params.state -in @('attached','detached') -or !$info.IsOffscreen)) { $found = $true; break }
+            if (!$params.ref) {
+                for ($child = $script:walker.GetFirstChild($element); $child; $child = $script:walker.GetNextSibling($child)) {
+                    $pending.Push($child)
+                }
+            }
+        } catch [System.Windows.Automation.ElementNotAvailableException] {}
+    }
+    if (!$found -and $pending.Count -gt 0) { return $false }
+    if ($params.state -in @('hidden','detached')) { return !$found }
+    return $found
+}
+
+function Press-Key($params, $window) {
+    $keys = @{ enter = 13; return = 13; escape = 27; esc = 27; tab = 9; space = 32; ' ' = 32; backspace = 8
+        delete = 46; arrowleft = 37; arrowright = 39; arrowup = 38; arrowdown = 40; home = 36; end = 35; pageup = 33; pagedown = 34 }
+    $key = [string]$params.key
+    if ($key -match '^[a-z0-9]$') { $code = [int][char]$key.ToUpperInvariant() }
+    else { $code = $keys[$key] }
+    if (!$code) { Fail 'Unsupported Windows key.' }
+    $options = @{ shift = 16; ctrl = 17; control = 17; alt = 18 }
+    $modifiers = [Collections.Generic.List[byte]]::new()
+    foreach ($name in $params.modifiers) {
+        $modifier = $options[[string]$name]
+        if (!$modifier) { Fail 'Unsupported Windows keyboard modifier.' }
+        if (!$modifiers.Contains([byte]$modifier)) { $modifiers.Add([byte]$modifier) }
+    }
+    if (![MearlWin32]::Press($window.hwnd, [byte]$code, $modifiers.ToArray())) {
+        Fail 'Keyboard input requires the Windows target window in the foreground and no physical modifier keys held.'
+    }
+    return @{ pressed = $true; dispatchMode = 'keyboard' }
+}
+
+function Invoke-Request([string]$command, $params) {
+    switch ($command) {
+        'apps' { return Get-AppOptions }
+        'open' { return Open-App $params }
+        'alive' {
+            $alive = @(foreach ($item in $params.apps) {
+                try { (Get-Application $item).processId } catch {}
+            })
+            foreach ($processId in @($script:attached.Keys)) {
+                if ($processId -notin $alive) { $script:attached.Remove($processId) }
+            }
+            return ,$alive
+        }
+        'detach' { $script:attached.Remove([int]$params.pid); return $true }
+    }
+    $target = Get-Application $params
+    switch ($command) {
+        'release' {
+            foreach ($item in $target.windows.Values) { $item.refs.Clear(); $item.capture = $null }
+            return $true
+        }
+        'close' {
+            $process = Get-TargetProcess $target
+            if (!$process.CloseMainWindow()) { Fail 'The Windows App did not have an enabled main window to close.' }
+            if (!$process.WaitForExit(4000)) { throw 'The App is still running. Check for an open window or confirmation dialog.' }
+            $script:attached.Remove($target.processId)
+            return $true
+        }
+        'windows' {
+            $front = [MearlWin32]::GetForegroundWindow()
+            $tabs = @(foreach ($item in (Get-Windows $target)) {
+                @{ id = $item.id; tabId = $item.id; kind = 'window'; title = $item.element.Current.Name
+                    url = ''; appId = $target.appId; active = ($front -eq $item.hwnd) }
+            })
+            return @{ tabs = $tabs }
+        }
+    }
+    $window = Get-Window $target $params.tabId
+    switch ($command) {
+        'snapshot' {
+            $window.refs.Clear()
+            $state = @{ count = 0; max = $params.maxNodes; depth = $params.depth; truncated = $false }
+            $tree = Read-Node $window.element $window $state 1
+            return @{ tree = $tree; truncated = $state.truncated }
+        }
+        'click' {
+            Invoke-Control (Get-ControlAction (Get-Reference $window $params.ref))
+            $window.capture = $null
+            return @{ clicked = $true; target = $params.ref; dispatchMode = 'uia' }
+        }
+        'type' {
+            $element = Get-Reference $window $params.ref
+            $value = Get-Pattern $element ([System.Windows.Automation.ValuePattern]::Pattern)
+            if (!$element.Current.IsEnabled -or !$value -or $value.Current.IsReadOnly) { Fail 'The Windows control has no writable value.' }
+            if ($element.Current.IsPassword -and !$params.clearFirst) { Fail 'Use clearFirst to replace a password field.' }
+            $text = [string]$params.text
+            $value.SetValue($(if ($params.clearFirst) { $text } else { $value.Current.Value + $text }))
+            $window.capture = $null
+            return @{ typed = $true; textLength = $text.Length }
+        }
+        'scroll' {
+            $result = Scroll-Window $params $window
+            $window.capture = $null
+            return $result
+        }
+        'matches' { return Test-Control $params $window }
+        'pressKey' {
+            $result = Press-Key $params $window
+            $window.capture = $null
+            return $result
+        }
+        'screenshot' { return Read-Screenshot $window }
+        'closeWindow' {
+            $pattern = Get-Pattern $window.element ([System.Windows.Automation.WindowPattern]::Pattern)
+            if (!$pattern) { Fail 'This Windows window does not expose WindowPattern.' }
+            $pattern.Close()
+            for ($i = 0; $i -lt 20; $i++) {
+                if (!(Get-TargetProcess $target) -or $window.id -notin @((Get-Windows $target).id)) { return @{ closed = $true } }
+                Start-Sleep -Milliseconds 100
+            }
+            throw 'The window is still open. Check for a confirmation dialog.'
+        }
+        { $_ -in @('drag','clickPoint') } {
+            $from = Get-Point $(if ($command -eq 'drag') { $params.from } else { $params.point }) $window
+            $to = if ($command -eq 'drag') { Get-Point $params.to $window } else { $from }
+            $duration = if ($command -eq 'drag') { [int]$params.durationMs } else { 0 }
+            if ($command -eq 'clickPoint' -and !$params.mouseOnly) {
+                $action = Get-PointAction $from $window
+                if ($action) {
+                    $window.capture = $null
+                    Invoke-Control $action
+                    return @{ clicked = $true; dispatchMode = 'uia' }
+                }
+            }
+            if (![MearlWin32]::Drag($window.hwnd, $from.x, $from.y, $to.x, $to.y, $duration)) {
+                Fail 'Physical input requires the Windows target in the foreground and unobstructed endpoints.'
+            }
+            $window.capture = $null
+            if ($command -eq 'drag') { return @{ dragged = $true } }
+            return @{ clicked = $true; dispatchMode = 'mouse' }
+        }
+        default { Fail 'Unknown Windows helper command.' }
+    }
+}
+
+while ($null -ne ($line = [Console]::ReadLine())) {
+    $request = $null
+    try {
+        $request = ConvertFrom-Json -InputObject $line
+        if ($request.deadline -and [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() -ge $request.deadline) {
+            Fail 'The action deadline passed before dispatch.'
+        }
+        $response = @{ id = $request.id; result = (Invoke-Request $request.command $request.params) }
+    } catch {
+        $exception = $_.Exception
+        $response = @{ id = $request.id; error = $exception.Message; precondition = [bool]$exception.Data['precondition'] }
+    }
+    try { [Console]::WriteLine((ConvertTo-Json -InputObject $response -Depth 100 -Compress)) }
+    catch { [Console]::WriteLine((@{ id = $request.id; error = 'The Windows result could not be serialized.' } | ConvertTo-Json -Compress)) }
+}

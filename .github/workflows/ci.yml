@@ -1,0 +1,69 @@
+name: Desktop Provider CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile --ignore-scripts
+      - run: pnpm typecheck
+      - run: npm pack
+      - run: |
+          version=$(node -p 'require("./package.json").version')
+          node tests/verify-package.mjs "mearl-provider-desktop-$version.tgz"
+  windows-build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile --ignore-scripts
+      - run: pnpm build
+      - name: Verify the Windows helper can handle a request without opening an app
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $helper = Join-Path $PWD 'dist\desktop-helper.ps1'
+          $result = '{"id":1,"command":"alive","params":{"apps":[]}}' | powershell.exe -NoProfile -NonInteractive -Mta -File $helper
+          if ($LASTEXITCODE -ne 0) { throw 'Windows helper exited with an error' }
+          $reply = $result | ConvertFrom-Json
+          if ($reply.id -ne 1 -or $reply.error -or $null -eq $reply.result -or $reply.result.Count -ne 0) {
+            throw 'Windows helper sent an unexpected response'
+          }
+  linux-desktop:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile --ignore-scripts
+      - run: pnpm build
+      - run: python3 -B -m unittest discover -s tests -p test_linux_helper.py
+      - name: Install Linux desktop test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y at-spi2-core dbus-x11 gir1.2-atspi-2.0 gir1.2-gtk-3.0 openbox python3-gi python3-xlib xauth xvfb
+      - name: Exercise the bundled helper against a GTK app
+        env:
+          NO_AT_BRIDGE: '0'
+          XDG_SESSION_TYPE: x11
+        run: dbus-run-session -- xvfb-run -a node tests/verify-linux.mjs

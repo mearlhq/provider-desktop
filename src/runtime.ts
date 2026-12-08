@@ -1,4 +1,5 @@
 import { readFileSync } from 'node:fs';
+import { setTimeout as delay } from 'node:timers/promises';
 import { createHash } from 'node:crypto';
 import {
   formatSnapshotNode, formatSnapshotWithLimits, PageActionDispatchUncertainError, PageActionPreconditionError, runActionBatch,
@@ -6,7 +7,7 @@ import {
 } from '@mearl/browser-core';
 import {
   createProviderServer, type ProviderAction, type ProviderActionContext, type ProviderBrowser,
-  type ProviderPackageMetadata,
+  type BrowserProviderOpenOperation, type JsonObject, type ProviderContext, type ProviderPackageMetadata, type ProviderStringSchema,
 } from '@mearl/provider';
 import { DesktopHelper, HelperError } from './helper.js';
 
@@ -14,7 +15,15 @@ const { version, mearl: { provider } } = JSON.parse(readFileSync(new URL('../pac
   version: string; mearl: { provider: ProviderPackageMetadata };
 };
 const { providerId, name, protocolVersion, browserType } = provider;
-const actions = ['tab_list', 'page_snapshot', 'page_click', 'page_type', 'run_actions', 'browser_release'] satisfies ProviderAction[];
+const actions = [
+  'tab_list', 'tab_close', 'page_snapshot', 'page_click', 'page_type',
+  'page_scroll', 'page_press', 'page_drag', 'page_wait', 'run_actions', 'browser_release',
+] satisfies ProviderAction[];
+const platform = process.platform === 'linux' ? 'linux' : process.platform === 'win32' ? 'windows' : 'macos';
+const appLabel = { macos: 'macOS App', windows: 'Windows App', linux: 'Linux App' }[platform];
+const idPrefix = { macos: 'mac', windows: 'win', linux: 'linux' }[platform];
+const appIdentifier = { macos: 'Bundle ID or pid:<number>', windows: 'Executable name or path',
+  linux: 'Executable name, absolute path or pid:<number>' }[platform];
 
 interface App {
   appId: string;
@@ -23,6 +32,7 @@ interface App {
   title: string;
   owned: boolean;
   screenshot: boolean;
+  unavailable?: ProviderAction[];
 }
 
 const entries = new Map<string, { app: App; browser: ProviderBrowser }>();
@@ -56,15 +66,20 @@ function bounded(value: unknown, name: string, fallback: number, upper: number) 
 
 function validateOptions(action: string, data: Record<string, unknown>, supported: string[]) {
   const extra = Object.keys(data).find(key => key !== 'tabId' && !supported.includes(key));
-  if (extra) throw new PageActionPreconditionError(`${action}: ${extra} is unavailable for macOS App windows.`);
+  if (extra) throw new PageActionPreconditionError(`${action}: ${extra} is unavailable for ${appLabel} windows.`);
 }
 
 async function invoke(request: ProviderActionContext): Promise<unknown> {
   const { action, deadline } = request;
   const entry = entries.get(request.browserId);
-  if (!entry) throw new PageActionPreconditionError('The macOS App is no longer attached.');
-  if (entry.browser.control.kind !== 'provider' || !entry.browser.control.capabilities.actions.includes(action))
-    throw new PageActionPreconditionError(`${action} is unavailable for macOS App windows.`);
+  if (!entry) throw new PageActionPreconditionError(`The ${appLabel} is no longer attached.`);
+  if (entry.browser.control.kind !== 'provider' || !entry.browser.control.capabilities.actions.includes(action)) {
+    if (platform === 'linux' && action === 'page_screenshot')
+      throw new PageActionPreconditionError('Linux window screenshots require X11, python3-xlib, and Composite.');
+    if (platform === 'linux' && (action === 'page_press' || action === 'page_drag'))
+      throw new PageActionPreconditionError('Linux physical input requires X11, python3-xlib, and XTEST. Use @eN for AT-SPI actions.');
+    throw new PageActionPreconditionError(`${action} is unavailable for ${appLabel} windows.`);
+  }
   if (action === 'run_actions') {
     return runActionBatch(request.data as unknown as RunActionsParams, async (name, data) => ({
       success: true, data: await invoke({ ...request, action: name as ProviderAction, data }),
@@ -78,10 +93,63 @@ async function invoke(request: ProviderActionContext): Promise<unknown> {
         await call('release');
         return { released: true };
       case 'tab_list': return await call('windows');
+      case 'tab_close':
+        validateOptions(action, data, []);
+        return await call('closeWindow', { tabId: data.tabId });
+      case 'page_scroll':
+        validateOptions(action, data, ['direction', 'distance', 'selector', 'containerPolicy']);
+        if (!['up', 'down', 'top', 'bottom'].includes(String(data.direction)) ||
+            (data.containerPolicy !== undefined && !['self', 'nearest'].includes(String(data.containerPolicy))))
+          throw new PageActionPreconditionError('Supply a scroll direction and an optional containerPolicy of self or nearest.');
+        if (data.selector !== undefined && (typeof data.selector !== 'string' || !/^@e\d+$/.test(data.selector)))
+          throw new PageActionPreconditionError('Use a current @eN to select the scroll area.');
+        return await call('scroll', { ...data, ref: data.selector, distance: bounded(data.distance, 'distance', 400, 10_000) });
+      case 'page_press':
+        validateOptions(action, data, ['key', 'modifiers', 'pressMode']);
+        if (typeof data.key !== 'string' || !data.key.length || data.key.length > 32 ||
+            (data.modifiers !== undefined && (!Array.isArray(data.modifiers) || data.modifiers.length > 4 ||
+              data.modifiers.some(key => typeof key !== 'string'))) ||
+            (data.pressMode !== undefined && !['auto', 'keyboard'].includes(String(data.pressMode))))
+          throw new PageActionPreconditionError('Supply a desktop key and optional modifiers.');
+        return await call('pressKey', data);
+      case 'page_drag':
+        validateOptions(action, data, ['from', 'to', 'dragMode', 'durationMs']);
+        if (data.dragMode !== undefined && !['auto', 'mouse'].includes(String(data.dragMode)))
+          throw new PageActionPreconditionError('Desktop drags require mouse input.');
+        for (const end of [data.from, data.to]) {
+          if (typeof end === 'string' ? !/^@e\d+$/.test(end) :
+              !end || typeof end !== 'object' || !('x' in end) || !('y' in end) ||
+                !Number.isFinite(end.x) || !Number.isFinite(end.y))
+            throw new PageActionPreconditionError('Supply a current @eN or a screenshot point for each drag endpoint.');
+        }
+        return await call('drag', { ...data, durationMs: bounded(data.durationMs, 'durationMs', 400, 2000) });
+      case 'page_wait': {
+        validateOptions(action, data, ['time', 'selector', 'state', 'text', 'exact', 'timeout', 'interval']);
+        const timeout = Math.min(deadline ?? Infinity, Date.now() + bounded(data.timeout, 'timeout', 5000, 300_000));
+        if (data.time !== undefined) {
+          const time = bounded(data.time, 'time', 1, 60_000);
+          if (data.selector !== undefined || data.text !== undefined || Date.now() + time >= timeout)
+            throw new PageActionPreconditionError('Use a time-only wait that fits within the action deadline.');
+          await delay(time);
+          return { waited: true };
+        }
+        const state = data.state ?? 'visible';
+        if ((data.selector !== undefined && (typeof data.selector !== 'string' || !/^@e\d+$/.test(data.selector))) ||
+            (data.text !== undefined && (typeof data.text !== 'string' || !data.text)) ||
+            (data.selector === undefined && data.text === undefined) ||
+            !['attached', 'detached', 'visible', 'hidden'].includes(String(state)))
+          throw new PageActionPreconditionError('Use a current @eN or text and a supported wait state.');
+        const interval = bounded(data.interval, 'interval', 200, 10_000);
+        while (Date.now() < timeout) {
+          if (await call<boolean>('matches', { ...data, ref: data.selector, state })) return { waited: true };
+          await delay(Math.min(interval, Math.max(0, timeout - Date.now())));
+        }
+        throw new PageActionPreconditionError('Timed out waiting for the desktop control.');
+      }
       case 'page_snapshot': {
         validateOptions(action, data, ['depth', 'maxChars', 'maxNodes', 'mode']);
         if (data.mode !== undefined && data.mode !== 'full')
-          throw new PageActionPreconditionError('macOS window snapshots support mode full.');
+          throw new PageActionPreconditionError(`${appLabel} snapshots support mode full.`);
         const maxNodes = bounded(data.maxNodes, 'maxNodes', 200, 1000);
         const maxChars = bounded(data.maxChars, 'maxChars', 24_000, 200_000);
         const depth = bounded(data.depth, 'depth', 15, 40);
@@ -97,11 +165,11 @@ async function invoke(request: ProviderActionContext): Promise<unknown> {
         validateOptions(action, data, ['selector', 'point', 'clickMode']);
         if (data.point !== undefined && data.selector === undefined) {
           if (data.clickMode !== undefined && data.clickMode !== 'auto' && data.clickMode !== 'mouse')
-            throw new PageActionPreconditionError('macOS window coordinate clicks support clickMode auto or mouse.');
-          return await call('clickPoint', { tabId: data.tabId, point: data.point });
+            throw new PageActionPreconditionError('Desktop window coordinate clicks support clickMode auto or mouse.');
+          return await call('clickPoint', { tabId: data.tabId, point: data.point, mouseOnly: data.clickMode === 'mouse' });
         }
         if (data.clickMode !== undefined && data.clickMode !== 'auto')
-          throw new PageActionPreconditionError('macOS control reference clicks support clickMode auto.');
+          throw new PageActionPreconditionError('Desktop control reference clicks support clickMode auto.');
         if (data.point !== undefined || typeof data.selector !== 'string' || !/^@e\d+$/.test(data.selector))
           throw new PageActionPreconditionError('Use a control @eN from page_snapshot or a point from page_screenshot.');
         return await call('click', { tabId: data.tabId, ref: data.selector });
@@ -115,9 +183,9 @@ async function invoke(request: ProviderActionContext): Promise<unknown> {
       case 'page_screenshot':
         validateOptions(action, data, ['format']);
         if (data.format !== undefined && data.format !== 'png')
-          throw new PageActionPreconditionError('macOS window screenshots use PNG.');
+          throw new PageActionPreconditionError('Desktop window screenshots use PNG.');
         return await call('screenshot', { tabId: data.tabId });
-      default: throw new PageActionPreconditionError(`${action} is unavailable for macOS App windows.`);
+      default: throw new PageActionPreconditionError(`${action} is unavailable for ${appLabel} windows.`);
     }
   } catch (error) {
     if (error instanceof HelperError) {
@@ -128,28 +196,61 @@ async function invoke(request: ProviderActionContext): Promise<unknown> {
   }
 }
 
-const server = createProviderServer({ definition: {
-  descriptor: { providerId, name, protocolVersion, version }, browserType, listBrowsers: list,
-  getLaunchForm: async () => ({ ...browserType.launchForm! }),
-  launch: ({ appId, attachExisting }, { deadline }) => serialize(async () => {
-    const app = await native().request<App>('open', { appId, attachExisting }, deadline);
+function openApp(operation: BrowserProviderOpenOperation, { appId, background }: JsonObject, { deadline }: ProviderContext) {
+  return serialize(async () => {
+    if (operation === 'attach' && background !== undefined)
+      throw new Error('background is only available for browser_manage launch.');
+    if (operation === 'launch' && typeof appId === 'string' && appId.startsWith('pid:'))
+      throw new Error('Use browser_manage attach to select a running process by PID.');
+    const app = await native().request<App>('open', { appId, operation, background }, deadline);
     const existing = [...entries.values()].find(entry => entry.app.pid === app.pid && entry.app.started === app.started);
     if (existing) return existing.browser;
     const key = createHash('sha256').update(`${process.pid}\0${++attachment}\0${app.appId}\0${app.pid}\0${app.started}`).digest('hex').slice(0, 20);
-    const browserId = `mac:${key}`;
+    const browserId = `${idPrefix}:${key}`;
+    const supported = actions.filter(action => !app.unavailable?.includes(action));
     const browser: ProviderBrowser = {
       browserId, name: app.title, status: 'connected', persistence: 'ephemeral',
       ownership: app.owned ? 'owned' : 'attached', operations: app.owned ? ['close', 'detach'] : ['detach'],
       control: { kind: 'provider', capabilities: {
-        actions: app.screenshot ? [...actions, 'page_screenshot'] : [...actions],
+        actions: app.screenshot ? [...supported, 'page_screenshot'] : supported,
         screenshot: app.screenshot ? 'native' : 'none',
       } },
-      details: { platform: 'macos', appId: app.appId },
+      details: { platform, appId: app.appId },
     };
     entries.set(browserId, { app, browser });
     publish();
     return browser;
-  }),
+  });
+}
+
+const server = createProviderServer({ definition: {
+  descriptor: { providerId, name, protocolVersion, version }, browserType, listBrowsers: list,
+  getLaunchForm: async ({ variant }) => {
+    const form = browserType.launchForm!;
+    const appId = form.inputSchema.properties.appId as ProviderStringSchema;
+    const manual = { ...form.inputSchema, properties: { ...form.inputSchema.properties, appId: {
+      ...appId, title: appIdentifier,
+    } } };
+    const operation = variant === 'attach' ? 'attach' : 'launch';
+    const options = variant === 'manual' ? [] : await serialize(() =>
+      native().request<Array<{ value: string; label: string }>>('apps', { operation }, Date.now() + 5000)).catch(() => []);
+    const selectable = operation === 'attach' ? options : options.filter(option => !option.value.startsWith('pid:'));
+    const picker = { ...manual, properties: { ...manual.properties, appId: {
+      ...manual.properties.appId, title: 'App', ...(selectable.length ? { options: selectable } : {}),
+    } } };
+    const attachForm = { ...picker, properties: { appId: picker.properties.appId } };
+    const selected = operation === 'attach' ? 'attach' : variant === 'manual' || !selectable.length ? 'manual' : 'app-picker';
+    return { ...form, operation, variant: selected, dynamicFields: ['appId'],
+      inputSchema: selected === 'attach' ? attachForm : selected === 'manual' ? manual : picker,
+      variants: [
+        { id: 'app-picker', title: '启动 App', locales: { en: { title: 'Launch an app' } }, inputSchema: picker, dynamicFields: ['appId'] },
+        { id: 'manual', title: '手动填写启动参数', locales: { en: { title: 'Enter launch parameters' } }, inputSchema: manual },
+        { id: 'attach', title: '接入已运行的 App', locales: { en: { title: 'Attach to a running app' } }, inputSchema: attachForm, dynamicFields: ['appId'] },
+      ],
+    };
+  },
+  launch: (options, context) => openApp('launch', options, context),
+  attach: (options, context) => openApp('attach', options, context),
   detach: ({ browserId }, { deadline }) => serialize(async () => {
     const entry = entries.get(browserId);
     if (entry) await native().request('detach', entry.app, deadline);
@@ -159,7 +260,7 @@ const server = createProviderServer({ definition: {
   }),
   close: ({ browserId }, { deadline }) => serialize(async () => {
     const entry = entries.get(browserId);
-    if (!entry?.app.owned) throw new Error('Use detach for an already running macOS App.');
+    if (!entry?.app.owned) throw new Error(`Use detach for an already running ${appLabel}.`);
     await native().request('close', entry.app, deadline);
     entries.delete(browserId);
     publish();

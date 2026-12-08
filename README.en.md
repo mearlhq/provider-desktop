@@ -2,25 +2,46 @@
 
 [简体中文](README.md) | [English](README.en.md)
 
-Launch or attach to macOS apps through Mearl. Each App instance has a `browserId` and each accessible window has its own `tabId`.
+Use Mearl to control native macOS, Windows, and Linux apps. Each app instance has a `browserId`. Each accessible window has a `tabId`.
 
-## Build and use
+## Installation
 
-Requires macOS 14 or later, the Swift Command Line Tools, and a Mearl host that supports Provider protocol 3. Grant Accessibility permission to the host that runs the Provider. Window screenshots also require Screen Recording permission.
+The shared archive includes macOS Universal 2, Windows, and Linux helpers. Installation requires Node.js 20.18 or later and Mearl 3.5.0 or later.
 
 ```sh
-pnpm install --frozen-lockfile
-pnpm build
-pnpm pack
-npx @mearl/setup provider install "@mearl/provider-desktop@file:$PWD/mearl-provider-desktop-0.1.0.tgz"
+npx @mearl/setup provider install @mearl/provider-desktop
+```
+
+- **macOS 14 or later.** Allow the Mearl host in System Settings under Privacy & Security → Accessibility. Screenshots and previews also require Screen Recording permission. Identify an app by its bundle ID, such as `com.apple.calculator`. If multiple processes share a bundle ID, choose the process in the app picker or attach by `pid:<number>`.
+- **Windows.** Run the host as the signed-in user on an interactive desktop. Identify an app by its executable name or a local absolute path. The helper uses the built-in Windows PowerShell and UI Automation. The available windows depend on the user's session and process privileges.
+- **Linux.** Start Mearl from the signed-in user's graphical session so it inherits the desktop's D-Bus and display environment. Install system Python 3.9 or later, PyGObject, and AT-SPI. On Debian and Ubuntu, run `sudo apt install at-spi2-core python3-gi gir1.2-atspi-2.0`. On X11, install `python3-xlib` for additional actions. Use `pid:<number>` to attach to a running app, or enter an executable name or absolute path.
+
+Browser Manager can list installed macOS apps and running Windows or Linux apps. It also accepts a manually entered app identifier.
+
+```sh
 mearl browser_manage --local --payload '{"operation":"launch","provider":"desktop","providerOptions":{"appId":"com.apple.calculator"}}'
 mearl tab_list --browser '<browserId>'
 mearl page_snapshot --browser '<browserId>' --payload '{"tabId":1}'
 mearl page_click --browser '<browserId>' --payload '{"tabId":1,"selector":"<snapshot @eN>"}'
 ```
 
-Use `attachExisting: true` to select a running App. `detach` leaves the App running. For Apps the Provider starts, `close` sends a normal quit request and waits for the App to exit.
+Use `browser_manage attach` to connect to a running app. Use `detach` to keep it running. Use `close` to ask an app launched by the provider to quit. Use `tab_close` to close one window. When a confirmation opens, refresh the window list or snapshot before acting on it.
 
-`page_snapshot` reads the window accessibility tree. `page_click` invokes a control's native Press action or clicks a pixel coordinate from a fresh screenshot of the frontmost window. `page_type` targets writable text controls. `page_screenshot` captures the target window. Use the `tabId` from discovery and an `@eN` from the current snapshot.
+## Actions and focus
 
-If the automatically started Provider lacks Accessibility permission, run `node dist/runtime.js` in an authorized terminal and call Mearl from another terminal. After local registration, quit TextEdit and run `node tests/verify.mjs` to check window snapshots, text input, screenshot, and quit with a temporary file.
+- `page_snapshot` in `full` mode reads the macOS accessibility, Windows UI Automation, or Linux AT-SPI tree. Accessible menus, drop-downs, modal controls, and file choosers use regular control refs. Take another snapshot after opening a menu.
+- `page_click` invokes accessible controls by ref. For screenshot coordinates, `auto` attempts a structured action first. Physical clicks require the target window in the foreground and the click point unobstructed.
+- `page_type` writes to editable controls. `page_scroll` uses the vertical scrolling interface exposed by the app. Choose a scroll container by ref when several are present.
+- `page_wait` accepts a ref, text, or a duration. `page_press` supports common keys and can use macOS accessibility confirm and cancel actions where available. Physical keyboard input and drags require the target window in the foreground. Coordinate drags also require a current screenshot.
+- macOS launches apps in the background by default and uses accessibility actions when available. When physical clicks, keys, or drags are required, the provider tries to raise the window for the given `tabId` and checks focus before sending input. Screenshot coordinates must still match the current window position. The menu bar item can pause and resume actions. Snapshots and the preview remain available while paused. Choose Show Window Preview to capture the last controlled window. Closing the preview stops capture.
+- On Windows, the default launch requests a minimized app window. Applications can handle that request differently. Window screenshots use system window capture and depend on the app's rendering support.
+- On Linux, AT-SPI supports window enumeration, snapshots, control clicks, typing, and scrolling on X11 and Wayland. Background actions and window closing depend on what the app exposes. The default launch does not request activation. The desktop and app decide whether the new window takes focus.
+- X11 screenshots and physical input require an EWMH-compatible window manager. Screenshots use Composite. Physical input requires XTEST and the target window in the foreground. On Wayland, use `@eN` control refs. Screenshot and physical input actions return an unsupported-action message.
+
+Structured action coverage depends on the app's accessibility implementation. Windows, Intel Macs, and first-run permission prompts on a fresh macOS account still need device verification.
+
+## Building the archive
+
+Run `pnpm install --frozen-lockfile` and `npm pack` on a Mac with the Swift command-line tools. The pack step builds both macOS architectures, preserves the helper's execute permissions, and includes the Windows and Linux helpers. Run `node tests/verify-package.mjs <archive>` to check the files, architectures, and macOS signature. On Windows and Linux, run `pnpm build` and then `npm pack --ignore-scripts` to create an archive for use on that platform.
+
+The macOS helper is ad hoc signed. Verify managed-device distribution policies in the target environment.

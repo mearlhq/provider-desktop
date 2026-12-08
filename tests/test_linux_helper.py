@@ -1,0 +1,217 @@
+import os
+import struct
+import sys
+import unittest
+import zlib
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'native'))
+from linux_helper import Desktop, Failure
+from linux_x11 import X11, png_image
+
+
+class Node:
+    def __init__(self, role, name='', *, pid=None, value='', states=None, actions=()):
+        self.role, self.name, self.pid, self.value = role, name, pid, value
+        self.states = {'ENABLED', 'SENSITIVE', 'SHOWING'} if states is None else set(states)
+        self.actions = tuple(actions)
+        self.invoked = []
+        self.children = []
+        self.parent = None
+        self.range = None
+
+    def add(self, *children):
+        self.children.extend(children)
+        for child in children:
+            child.parent = self
+
+    def get_child_count(self): return len(self.children)
+    def get_child_at_index(self, index): return self.children[index]
+    def get_parent(self): return self.parent
+    def get_process_id(self): return self.pid
+    def get_role_name(self): return self.role
+    def get_name(self): return self.name
+    def get_description(self): return ''
+    def get_state_set(self): return SimpleNamespace(contains=self.states.__contains__)
+    def get_action_iface(self): return self if self.actions else None
+    def get_n_actions(self): return len(self.actions)
+    def get_action_name(self, index): return self.actions[index]
+    def do_action(self, index): self.invoked.append(self.actions[index]); return True
+    def get_editable_text_iface(self): return self if self.role == 'password text' or 'EDITABLE' in self.states else None
+    def get_text_iface(self): return self if self.role in ('entry', 'text', 'password text') else None
+    def get_character_count(self): return len(self.value)
+    def read_text(self, start, end):
+        if self.role == 'password text':
+            raise AssertionError('AT-SPI password text must not be read')
+        return self.value[start:end]
+    def set_text_contents(self, text): self.value = text; return True
+    def insert_text(self, position, text, length):
+        self.value = self.value[:position] + text.encode('utf-8')[:length].decode('utf-8') + self.value[position:]
+        return True
+    def get_value_iface(self): return self if self.range else None
+    def get_minimum_value(self): return self.range[0]
+    def get_maximum_value(self): return self.range[1]
+    def get_current_value(self): return self.range[2]
+    def set_current_value(self, value): self.range[2] = value; return True
+
+
+class States:
+    def __getattr__(self, name):
+        return name
+
+
+def all_refs(node):
+    yield node['name'], node['ref']
+    for child in node['children']:
+        yield from all_refs(child)
+
+
+class LinuxHelperTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Node('desktop')
+        self.app = Node('application', 'Example', pid=501)
+        self.other = Node('application', 'Other', pid=502)
+        self.window = Node('frame', 'Example', states={'ACTIVE', 'SHOWING'})
+        self.button = Node('push button', 'Open', actions=['click'])
+        self.field = Node('text', 'Search', value='初始', states={'ENABLED', 'SENSITIVE', 'SHOWING', 'EDITABLE'})
+        self.password = Node('password text', 'Password', value='private-value')
+        self.pane = Node('scroll pane', 'Results')
+        self.bar = Node('scroll bar', 'Vertical', states={'VERTICAL', 'ENABLED'})
+        self.bar.range = [0, 100, 30]
+        self.root.add(self.app, self.other)
+        self.app.add(self.window)
+        self.window.add(self.button, self.field, self.password, self.pane)
+        self.pane.add(self.bar)
+        self.identities = {501: 'start-one', 502: 'start-two'}
+        ax = SimpleNamespace(get_desktop=lambda _: self.root, StateType=States(), CoordType=SimpleNamespace(SCREEN=0),
+                             Text=SimpleNamespace(get_text=Node.read_text))
+        self.desktop = Desktop(ax, start=self.identities.get, executable=lambda _: '/usr/bin/fixture',
+                               name=lambda _: 'fixture')
+
+    def attached(self):
+        entry = self.desktop.perform('open', {'appId': 'pid:501', 'operation': 'attach'})
+        tab = self.desktop.perform('windows', entry)['tabs'][0]
+        return {**entry, 'tabId': tab['tabId']}
+
+    def snapshot(self, params, limit=100):
+        return self.desktop.perform('snapshot', {**params, 'maxNodes': limit, 'depth': 10})
+
+    def test_background_refs_typing_scroll_wait_and_password(self):
+        params = self.attached()
+        self.assertFalse(params['screenshot'])
+        self.assertFalse(params['owned'])
+        self.assertEqual(params['unavailable'], ['page_press', 'page_drag'])
+        tree = self.snapshot(params)['tree']
+        self.assertNotIn('private-value', str(tree))
+        self.assertEqual(next(child for child in tree['children'] if child['name'] == 'Search')['role'], 'textbox')
+        refs = dict(all_refs(tree))
+        result = self.desktop.perform('click', {**params, 'ref': refs['Open']})
+        self.assertEqual(result['dispatchMode'], 'ax')
+        self.assertEqual(self.button.invoked, ['click'])
+        self.desktop.perform('type', {**params, 'ref': refs['Search'], 'text': '你好🙂'})
+        self.assertEqual(self.field.value, '初始你好🙂')
+        self.desktop.perform('type', {**params, 'ref': refs['Search'], 'text': '新', 'clearFirst': True})
+        self.assertTrue(self.desktop.perform('matches', {**params, 'text': '新', 'state': 'visible', 'exact': True}))
+        self.desktop.perform('scroll', {**params, 'ref': refs['Results'], 'direction': 'bottom', 'distance': 400})
+        self.assertEqual(self.bar.range[2], 100)
+
+    def test_ref_invalidation_window_scope_and_pid_reuse(self):
+        params = self.attached()
+        tree = self.snapshot(params)['tree']
+        old = dict(all_refs(tree))['Open']
+        tree = self.snapshot(params, limit=2)
+        self.assertTrue(tree['truncated'])
+        with self.assertRaisesRegex(Failure, 'fresh page_snapshot'):
+            self.desktop.perform('click', {**params, 'ref': old})
+        current = dict(all_refs(tree['tree']))['Open']
+        self.other.add(self.button)
+        with self.assertRaisesRegex(Failure, 'fresh page_snapshot'):
+            self.desktop.perform('click', {**params, 'ref': current})
+        self.identities[501] = 'reused'
+        self.assertEqual(self.desktop.perform('alive', {'apps': [params]}), [])
+        with self.assertRaisesRegex(Failure, 'no longer attached'):
+            self.desktop.perform('windows', params)
+
+    def test_close_must_be_graceful_and_owned(self):
+        params = self.attached()
+        with self.assertRaisesRegex(Failure, 'Use detach'):
+            self.desktop.perform('close', params)
+        self.window.actions = ('close',)
+        def close(_):
+            self.app.children.clear()
+            return True
+        self.window.do_action = close
+        self.assertEqual(self.desktop.perform('closeWindow', params), {'closed': True})
+
+    def test_launch_checks_process_identity_and_never_uses_a_shell(self):
+        self.root.children = [self.other]
+        args = []
+        def launch(argv, **options):
+            args.append((argv, options))
+            self.root.add(self.app)
+            return SimpleNamespace(pid=501, poll=lambda: None)
+        self.desktop.launch_process = launch
+        with patch('linux_helper.shutil.which', return_value='/usr/bin/fixture'), patch('linux_helper.os.path.isfile', return_value=True):
+            result = self.desktop.perform('open', {'appId': 'unique-app'})
+        self.assertTrue(result['owned'])
+        self.assertEqual(args[0][0], ['/usr/bin/fixture'])
+        self.assertNotIn('shell', args[0][1])
+
+    def test_wayland_never_uses_the_xwayland_display_for_input(self):
+        with patch.dict(os.environ, {'WAYLAND_DISPLAY': 'wayland-0', 'DISPLAY': ':0'}):
+            self.assertIsNone(X11.open())
+        with self.assertRaisesRegex(Failure, 'require an X11 session'):
+            self.desktop.perform('screenshot', self.attached())
+
+    def test_coordinate_auto_click_stays_inside_the_snapshotted_window(self):
+        params = self.attached()
+        target = SimpleNamespace(id=9)
+        geometry = (12, 15, 100, 100)
+        calls = []
+        self.desktop.x11 = SimpleNamespace(target=lambda *_: target, geometry=lambda _: geometry,
+                                           drag=lambda *args: calls.append(args))
+        window = self.desktop.apps[params['pid']].windows[params['tabId']]
+        self.button.get_component_iface = lambda: None
+        self.window.get_component_iface = lambda: SimpleNamespace(
+            get_accessible_at_point=lambda *_: self.button,
+            get_extents=lambda _: None,
+        )
+        window.capture = (target.id, geometry)
+        point = {**params, 'point': {'x': 10, 'y': 20}}
+        self.assertEqual(self.desktop.perform('clickPoint', point)['dispatchMode'], 'ax')
+        self.assertFalse(calls)
+        with self.assertRaisesRegex(Failure, 'fresh screenshot'):
+            self.desktop.perform('clickPoint', point)
+        window.capture = (target.id, geometry)
+        self.other.add(self.button)
+        self.assertEqual(self.desktop.perform('clickPoint', point)['dispatchMode'], 'mouse')
+        self.assertEqual(self.button.invoked, ['click'])
+        self.assertEqual(calls, [(target, (22, 35), (22, 35), 0)])
+
+
+class X11Tests(unittest.TestCase):
+    def test_pixel_conversion_uses_drawable_rgb_channels(self):
+        raw = bytes.fromhex('302010ff607050ff')
+        png = png_image(raw, 2, 1, 32, 32, True, (0xff0000, 0xff00, 0xff))
+        self.assertEqual(png[:8], bytes.fromhex('89504e470d0a1a0a'))
+        self.assertEqual(struct.unpack('>II', png[16:24]), (2, 1))
+        length = struct.unpack('>I', png[33:37])[0]
+        self.assertEqual(zlib.decompress(png[41:41 + length]), bytes.fromhex('00102030507060'))
+
+    def test_drag_releases_the_mouse_on_focus_loss(self):
+        target = object()
+        native = X11.__new__(X11)
+        events = []
+        native.x = SimpleNamespace(Button1Mask=1, MotionNotify=6, ButtonPress=4, ButtonRelease=5)
+        native.display = SimpleNamespace(sync=lambda: None)
+        native.root = SimpleNamespace(query_pointer=lambda: SimpleNamespace(mask=0))
+        native.input_available = True
+        active = iter([True, True, False])
+        native.active = lambda _: next(active)
+        native.target_at = lambda *_: True
+        native.xtest = SimpleNamespace(fake_input=lambda _display, event, *_args, **_kwargs: events.append(event))
+        with self.assertRaisesRegex(Failure, 'lost focus'):
+            native.drag(target, (5, 5), (20, 20), 1)
+        self.assertEqual(events, [6, 4, 5])

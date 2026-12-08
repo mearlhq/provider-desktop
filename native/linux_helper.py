@@ -1,0 +1,655 @@
+from __future__ import annotations
+
+import json
+import math
+import os
+import shutil
+import subprocess
+import sys
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from linux_x11 import Failure, X11
+
+remote_errors = (RuntimeError, OSError)
+
+
+def process_start(pid):
+    if not isinstance(pid, int) or pid <= 0:
+        return None
+    try:
+        root = Path('/proc') / str(pid)
+        if root.stat().st_uid != os.getuid():
+            return None
+        fields = (root / 'stat').read_text().rsplit(')', 1)[1].split()
+        return fields[19] if fields[0] != 'Z' else None
+    except (OSError, IndexError):
+        return None
+
+
+def process_executable(pid):
+    try:
+        return os.readlink(f'/proc/{pid}/exe')
+    except OSError:
+        return None
+
+
+def process_name(pid):
+    try:
+        return (Path('/proc') / str(pid) / 'comm').read_text().strip()
+    except OSError:
+        return None
+
+
+def now_ms():
+    return time.time_ns() // 1_000_000
+
+
+def safe(callback, default=None):
+    try:
+        return callback()
+    except remote_errors:
+        return default
+
+
+WINDOW_ROLES = {'frame', 'window', 'dialog', 'alert', 'file chooser'}
+CLICK_ACTIONS = {'click', 'press', 'activate', 'toggle', 'expand', 'collapse', 'open', 'show menu', 'select', 'check', 'uncheck'}
+ROLE_NAMES = {
+    'push button': 'button', 'push button menu': 'button', 'toggle button': 'button',
+    'check box': 'checkbox', 'radio button': 'radio', 'page tab': 'tab',
+    'page tab list': 'tablist', 'entry': 'textbox', 'password text': 'textbox',
+    'combo box': 'combobox', 'menu bar': 'menubar', 'check menu item': 'menuitemcheckbox',
+    'radio menu item': 'menuitemradio', 'menu item': 'menuitem', 'label': 'text',
+    'static': 'text', 'scroll pane': 'scrollarea', 'scroll bar': 'scrollbar',
+}
+
+
+@dataclass
+class Window:
+    id: int
+    node: object
+    refs: dict = field(default_factory=dict)
+    capture: tuple | None = None
+
+
+@dataclass
+class Application:
+    id: str
+    pid: int
+    started: str
+    title: str
+    root: object
+    owned: bool
+    windows: dict = field(default_factory=dict)
+
+
+class Desktop:
+    def __init__(self, atspi, x11=None, start=process_start, executable=process_executable, name=process_name,
+                 launch=subprocess.Popen, context=None):
+        self.ax = atspi
+        self.x11 = x11
+        self.context = context
+        self.process_start = start
+        self.executable = executable
+        self.process_name = name
+        self.launch_process = launch
+        self.apps = {}
+        self.children = {}
+        self.next_tab = 0
+        self.next_ref = 0
+        self.deadline = 0
+
+    def check_deadline(self):
+        if self.deadline and now_ms() >= self.deadline:
+            raise Failure('The Linux action deadline passed before dispatch.')
+
+    def roots(self):
+        self.check_deadline()
+        if self.context:
+            for _ in range(64):
+                if not self.context.iteration(False):
+                    break
+        root = self.ax.get_desktop(0)
+        if root is None:
+            raise Failure('Start an AT-SPI accessibility session in the logged-in Linux desktop.')
+        for node in self.child_nodes(root):
+            pid = safe(node.get_process_id)
+            started = self.process_start(pid)
+            if started:
+                yield node, pid, started
+
+    def child_nodes(self, node):
+        count = safe(node.get_child_count, 0)
+        for index in range(min(4096, count)):
+            self.check_deadline()
+            child = safe(lambda: node.get_child_at_index(index))
+            if child is not None:
+                yield child
+
+    def role(self, node):
+        return safe(node.get_role_name, 'unknown').lower()
+
+    def titled(self, node):
+        return safe(node.get_name, '') or safe(node.get_description, '') or ''
+
+    def states(self, node):
+        return safe(node.get_state_set)
+
+    def has(self, states, flag):
+        return states is not None and states.contains(getattr(self.ax.StateType, flag))
+
+    def available(self, states):
+        return states is not None and not self.has(states, 'DEFUNCT') and (
+            self.has(states, 'ENABLED') or self.has(states, 'SENSITIVE'))
+
+    def process_matches(self, app_id, pid):
+        if app_id.startswith('pid:'):
+            return app_id == f'pid:{pid}'
+        path = self.executable(pid)
+        if os.path.isabs(app_id):
+            return bool(path and os.path.realpath(app_id) == os.path.realpath(path))
+        return bool((path and os.path.basename(path) == app_id) or self.process_name(pid) == app_id)
+
+    def reap(self):
+        for pid, child in list(self.children.items()):
+            if child.poll() is not None:
+                self.children.pop(pid, None)
+
+    def attach(self, app_id, root, pid, started, owned=False):
+        current = self.apps.get(pid)
+        if current and current.started == started:
+            if current.root != root:
+                current.root = root
+                current.windows.clear()
+            return current
+        title = self.titled(root) or self.process_name(pid) or app_id
+        app = Application(app_id, pid, started, title, root, owned)
+        self.apps[pid] = app
+        return app
+
+    def open(self, params):
+        app_id = params.get('appId')
+        if not isinstance(app_id, str) or not app_id or len(app_id) > 256 or '\0' in app_id or (
+                '/' in app_id and not os.path.isabs(app_id)):
+            raise Failure('Use an executable name, absolute executable path, or pid:<number>.')
+        if app_id.startswith('pid:') and (not app_id[4:].isascii() or not app_id[4:].isdigit()):
+            raise Failure('Use pid:<number> to select a running Linux App.')
+        matching = [(root, pid, start) for root, pid, start in self.roots() if self.process_matches(app_id, pid)]
+        if len(matching) > 1:
+            raise Failure('More than one Linux App matches. Select a running App by pid:<number>.')
+        if matching:
+            root, pid, started = matching[0]
+            app = self.attach(app_id, root, pid, started)
+            if params.get('background') is False:
+                windows = self.windows(app)
+                if self.x11 and len(windows) == 1:
+                    self.x11.activate(pid, self.titled(windows[0].node), self.bounds(windows[0].node))
+            return self.public_app(app)
+        if params.get('operation') == 'attach' or app_id.startswith('pid:'):
+            raise Failure('No running App with an AT-SPI root matches this identifier.')
+        executable = shutil.which(app_id)
+        if not executable or not os.path.isfile(executable):
+            raise Failure('No executable matched. Supply its name on PATH or an absolute executable path.')
+
+        env = os.environ.copy()
+        if params.get('background') is not False:
+            env.pop('XDG_ACTIVATION_TOKEN', None)
+            env.pop('DESKTOP_STARTUP_ID', None)
+        self.check_deadline()
+        try:
+            child = self.launch_process([executable], env=env, start_new_session=True, stdin=subprocess.DEVNULL,
+                                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except OSError as error:
+            raise Failure('Linux could not start the selected executable.') from error
+        self.children[child.pid] = child
+        started = self.process_start(child.pid)
+        wait_until = min(now_ms() + 6000, self.deadline or float('inf'))
+        while now_ms() < wait_until and child.poll() is None and started:
+            for root, pid, identity in self.roots():
+                if pid == child.pid and identity == started:
+                    return self.public_app(self.attach(app_id, root, pid, identity, owned=True))
+            time.sleep(0.12)
+        raise Failure('The executable started, but its AT-SPI App was not confirmed. Open the App picker before retrying.', False)
+
+    def public_app(self, app):
+        physical = bool(self.x11 and self.x11.input_available)
+        return {'appId': app.id, 'title': app.title, 'pid': app.pid, 'started': app.started, 'owned': app.owned,
+                'screenshot': bool(self.x11 and self.x11.capture_available),
+                'unavailable': [] if physical else ['page_press', 'page_drag']}
+
+    def app_options(self):
+        return sorted(
+            ({'value': f'pid:{pid}', 'label': f'{self.titled(root) or self.process_name(pid) or "App"} · {pid}'}
+             for root, pid, _ in self.roots()), key=lambda entry: entry['label'].casefold(),
+        )
+
+    def app_for(self, params):
+        app = self.apps.get(params.get('pid'))
+        if app is None or app.started != params.get('started') or app.id != params.get('appId') or (
+                self.process_start(app.pid) != app.started):
+            raise Failure('The Linux App is no longer attached. Run browser_manage launch again.')
+        return app
+
+    def windows(self, app):
+        # The process may stay alive after its accessibility root disconnects.
+        live = next((node for node, pid, start in self.roots() if pid == app.pid and start == app.started and node == app.root), None)
+        if live is None:
+            raise Failure('This Linux App no longer exposes its AT-SPI root.')
+        current = {}
+        for node in self.child_nodes(live):
+            if self.role(node) not in WINDOW_ROLES or self.has(self.states(node), 'DEFUNCT'):
+                continue
+            window = next((entry for entry in app.windows.values() if entry.node == node), None)
+            if window is None:
+                self.next_tab += 1
+                window = Window(self.next_tab, node)
+            current[window.id] = window
+        app.windows = current
+        return list(current.values())
+
+    def window_for(self, app, params):
+        if not isinstance(params.get('tabId'), int):
+            raise Failure('Use a tabId returned by tab_list.')
+        self.windows(app)
+        window = app.windows.get(params['tabId'])
+        if window is None:
+            raise Failure('The Linux window closed. Run tab_list again.')
+        return window
+
+    def walk(self, root, depth, limit):
+        seen = set()
+        def visit(node, level):
+            self.check_deadline()
+            if node in seen or self.has(self.states(node), 'DEFUNCT'):
+                return
+            seen.add(node)
+            yield node, level
+            if len(seen) > limit:
+                return
+            if level < depth:
+                for child in self.child_nodes(node):
+                    yield from visit(child, level + 1)
+                    if len(seen) > limit:
+                        return
+        yield from visit(root, 0)
+
+    def value(self, node, role):
+        if role not in ('entry', 'text', 'paragraph', 'label', 'static'):
+            return None
+        text = safe(node.get_text_iface)
+        if text:
+            length = safe(text.get_character_count, 0)
+            if length:
+                # Accessible also has a deprecated get_text method for retrieving this interface.
+                return safe(lambda: self.ax.Text.get_text(text, 0, min(length, 1000)))
+        return None
+
+    def snapshot(self, window, params):
+        depth, limit = params['depth'], params['maxNodes']
+        seen = []
+        refs = {}
+        tree = {'role': 'window', 'name': ''}
+        truncated = False
+        for node, level in self.walk(window.node, depth, limit):
+            if len(refs) >= limit:
+                truncated = True
+                break
+            role = self.role(node)
+            self.next_ref += 1
+            ref = f'@e{self.next_ref}'
+            states = self.states(node)
+            normalized_role = ROLE_NAMES.get(role, role.replace(' ', '') or 'unknown')
+            if role == 'text' and self.has(states, 'EDITABLE'):
+                normalized_role = 'textbox'
+            item = {'ref': ref, 'role': normalized_role, 'name': self.titled(node)[:1000], 'children': []}
+            if not self.available(states):
+                item['disabled'] = True
+            if self.has(states, 'FOCUSED'):
+                item['focused'] = True
+            if item['role'] in ('checkbox', 'radio', 'menuitemcheckbox', 'menuitemradio'):
+                item['checked'] = self.has(states, 'CHECKED')
+            value = self.value(node, role)
+            if value is not None:
+                item['value'] = value
+            refs[ref] = node
+            if level == 0:
+                tree = item
+            else:
+                seen[level - 1]['children'].append(item)
+            seen[level:] = [item]
+            truncated |= level == depth and safe(node.get_child_count, 0) > 0
+        window.refs = refs
+        return {'tree': tree, 'truncated': truncated}
+
+    def ancestors(self, node, root):
+        seen = set()
+        while node is not None and len(seen) < 96 and node not in seen:
+            self.check_deadline()
+            seen.add(node)
+            yield node
+            if node == root:
+                return
+            node = safe(node.get_parent)
+
+    def reference(self, window, ref):
+        node = window.refs.get(ref)
+        if node is None or self.has(self.states(node), 'DEFUNCT') or not any(
+                ancestor == window.node for ancestor in self.ancestors(node, window.node)):
+            raise Failure('The Linux control changed. Take a fresh page_snapshot.')
+        return node
+
+    def action(self, node, names):
+        interface = safe(node.get_action_iface)
+        if not interface:
+            return False
+        count = min(48, safe(interface.get_n_actions, 0))
+        for index in range(count):
+            name = safe(lambda: interface.get_action_name(index), '') or ''
+            if name.casefold().replace('_', ' ').replace('-', ' ') not in names:
+                continue
+            self.check_deadline()
+            if not safe(lambda: interface.do_action(index), False):
+                raise Failure('The target App did not confirm the AT-SPI action.', False)
+            return True
+        return False
+
+    def click(self, window, params):
+        node = self.reference(window, params.get('ref'))
+        if not self.available(self.states(node)):
+            raise Failure('The Linux control is disabled.')
+        window.capture = None
+        if not self.action(node, CLICK_ACTIONS):
+            raise Failure('This Linux control does not expose an AT-SPI click action.')
+        return {'clicked': True, 'dispatchMode': 'ax'}
+
+    def type_into(self, window, params):
+        node = self.reference(window, params.get('ref'))
+        editable = safe(node.get_editable_text_iface)
+        if not editable or not self.available(self.states(node)):
+            raise Failure('This Linux control does not expose a writable AT-SPI text field.')
+        text = params['text']
+        if '\0' in text:
+            raise Failure('Linux AT-SPI text fields do not accept NUL characters.')
+        try:
+            encoded = text.encode('utf-8')
+        except UnicodeEncodeError as error:
+            raise Failure('Supply valid Unicode text for the Linux field.') from error
+        if not text and not params.get('clearFirst'):
+            return {'typed': True, 'textLength': 0}
+        self.check_deadline()
+        window.capture = None
+        if params.get('clearFirst'):
+            result = safe(lambda: editable.set_text_contents(text), False)
+        else:
+            field = safe(node.get_text_iface)
+            count = safe(field.get_character_count) if field else None
+            if not isinstance(count, int) or count < 0 or self.role(node) == 'password text':
+                raise Failure('Use clearFirst to write to a Linux field whose current length is unavailable.')
+            # AT-SPI expects a character offset and a byte length.
+            self.check_deadline()
+            result = safe(lambda: editable.insert_text(count, text, len(encoded)), False)
+        if not result:
+            raise Failure('The Linux App did not confirm the text edit.', False)
+        return {'typed': True, 'textLength': len(text.encode('utf-16-le')) // 2}
+
+    def bounds(self, node):
+        component = safe(node.get_component_iface)
+        extent = safe(lambda: component.get_extents(self.ax.CoordType.SCREEN)) if component else None
+        if extent and extent.width > 0 and extent.height > 0:
+            return extent.x, extent.y, extent.width, extent.height
+        return None
+
+    def click_accessible_point(self, window, point):
+        node = window.node
+        seen = {node}
+        for _ in range(40):
+            self.check_deadline()
+            component = safe(node.get_component_iface)
+            if component is None:
+                break
+            child = safe(lambda: component.get_accessible_at_point(*point, self.ax.CoordType.SCREEN))
+            if child is None or child in seen:
+                break
+            if not any(ancestor == node for ancestor in self.ancestors(child, node)):
+                break
+            node = child
+            seen.add(node)
+        for candidate in self.ancestors(node, window.node):
+            if candidate == window.node:
+                break
+            if self.available(self.states(candidate)) and self.action(candidate, CLICK_ACTIONS):
+                return True
+        return False
+
+    def scroll(self, window, params):
+        selected = self.reference(window, params['ref']) if params.get('ref') else window.node
+        if params.get('ref') and params.get('containerPolicy') == 'self':
+            containers = [selected]
+        elif params.get('ref'):
+            containers = list(self.ancestors(selected, window.node))
+        else:
+            containers = [node for node, _ in self.walk(window.node, 15, 200) if self.role(node) == 'scroll pane']
+            if len(containers) > 1:
+                raise Failure('Multiple Linux scroll areas are available. Select one by @eN.')
+            if not containers:
+                containers = [window.node]
+
+        for container in containers:
+            if container != selected and container != window.node and self.role(container) != 'scroll pane':
+                continue
+            candidates = [container, *self.child_nodes(container)]
+            bars = [candidate for candidate in candidates if self.role(candidate) == 'scroll bar' and (
+                self.has(self.states(candidate), 'VERTICAL') or not self.has(self.states(candidate), 'HORIZONTAL')
+            ) and self.available(self.states(candidate))]
+            if len(bars) > 1:
+                raise Failure('Select the vertical Linux scrollbar by @eN.')
+            if not bars:
+                continue
+            value = safe(bars[0].get_value_iface)
+            if not value:
+                continue
+            minimum = safe(value.get_minimum_value)
+            maximum = safe(value.get_maximum_value)
+            current = safe(value.get_current_value)
+            if any(value is None or not math.isfinite(value) for value in (minimum, maximum, current)) or maximum <= minimum:
+                continue
+            direction = params['direction']
+            amount = (maximum - minimum) * min(1, params['distance'] / 2400)
+            targets = {'top': minimum, 'bottom': maximum, 'up': max(minimum, current - amount),
+                       'down': min(maximum, current + amount)}
+            target = targets[direction]
+            self.check_deadline()
+            if target != current and not safe(lambda: value.set_current_value(target), False):
+                raise Failure('The Linux App did not confirm scrolling.', False)
+            window.capture = None
+            return {'scrolled': current != target, 'direction': direction}
+        raise Failure('This Linux window does not expose a vertical AT-SPI scrollbar. Use a scrollbar or scroll area @eN.')
+
+    def matches(self, window, params):
+        reference = params.get('ref')
+        if reference:
+            try:
+                nodes = [self.reference(window, reference)]
+            except Failure:
+                nodes = []
+        else:
+            nodes = (node for node, _ in self.walk(window.node, 40, 1501))
+        attached = params['state'] in ('attached', 'detached')
+        invert = params['state'] in ('hidden', 'detached')
+        query = params.get('text')
+        for count, node in enumerate(nodes):
+            if count >= 1500:
+                return False
+            if not attached and not self.has(self.states(node), 'SHOWING'):
+                continue
+            if query:
+                texts = [self.titled(node), self.value(node, self.role(node)) or '']
+                if not any(text == query if params.get('exact') else query.casefold() in text.casefold() for text in texts):
+                    continue
+            return not invert
+        return invert
+
+    def close_window(self, app, window, wait=True):
+        if not self.action(window.node, {'close', 'dismiss'}):
+            if not self.x11 or not self.x11.close_window(app.pid, self.titled(window.node), self.bounds(window.node)):
+                raise Failure('This Linux window does not expose a close action. Close it in the App.')
+        if wait:
+            until = min(now_ms() + 1900, self.deadline or float('inf'))
+            while now_ms() < until:
+                if self.process_start(app.pid) != app.started or window.id not in {entry.id for entry in self.windows(app)}:
+                    return {'closed': True}
+                time.sleep(0.1)
+            raise Failure('The Linux window is still open. Check for a confirmation dialog.', False)
+        return {'closed': True}
+
+    def close_app(self, app):
+        if not app.owned:
+            raise Failure('Use detach for an already running Linux App.')
+        self.check_deadline()
+        if not self.action(app.root, {'quit', 'exit', 'close application'}):
+            windows = self.windows(app)
+            active = [window for window in windows if self.has(self.states(window.node), 'ACTIVE')]
+            # Closing one window at a time lets the App show and resolve a save dialog.
+            if not windows:
+                raise Failure('The Linux App does not expose a graceful quit action. Use detach.')
+            self.close_window(app, (active or windows)[0], wait=False)
+        until = min(now_ms() + 2400, self.deadline or float('inf'))
+        while now_ms() < until:
+            self.reap()
+            if self.process_start(app.pid) != app.started:
+                self.apps.pop(app.pid, None)
+                return True
+            time.sleep(0.1)
+        raise Failure('The Linux App is still running. Check its windows or any confirmation dialog.', False)
+
+    def perform(self, cmd, params, deadline=None):
+        self.deadline = deadline or now_ms() + 20_000
+        self.check_deadline()
+        self.reap()
+        if cmd == 'open':
+            return self.open(params)
+        if cmd == 'apps':
+            return self.app_options()
+        if cmd == 'alive':
+            return [app.pid for candidate in params.get('apps', [])
+                    if (app := self.apps.get(candidate.get('pid'))) is not None
+                    and app.started == candidate.get('started') == self.process_start(app.pid)]
+        if cmd == 'detach':
+            candidate = self.apps.get(params.get('pid'))
+            if candidate and candidate.started == params.get('started') and candidate.id == params.get('appId'):
+                self.apps.pop(candidate.pid, None)
+            return True
+
+        app = self.app_for(params)
+        if cmd == 'windows':
+            return {'tabs': [{'id': window.id, 'tabId': window.id, 'title': self.titled(window.node) or app.title,
+                              'active': self.has(self.states(window.node), 'ACTIVE'), 'kind': 'window', 'url': '', 'appId': app.id}
+                             for window in self.windows(app)]}
+        if cmd == 'close':
+            return self.close_app(app)
+        if cmd == 'release':
+            for window in app.windows.values():
+                window.refs.clear()
+                window.capture = None
+            return True
+        window = self.window_for(app, params)
+        if cmd == 'snapshot':
+            return self.snapshot(window, params)
+        if cmd == 'click':
+            return self.click(window, params)
+        if cmd == 'type':
+            return self.type_into(window, params)
+        if cmd == 'scroll':
+            return self.scroll(window, params)
+        if cmd == 'matches':
+            return self.matches(window, params)
+        if cmd == 'closeWindow':
+            return self.close_window(app, window)
+        if cmd in ('screenshot', 'clickPoint', 'pressKey', 'drag'):
+            if not self.x11:
+                raise Failure('Linux physical input and window screenshots require an X11 session and python3-xlib.')
+            return self.x11_action(cmd, app, window, params)
+        raise Failure('Unknown Linux Desktop helper command.')
+
+    def x11_action(self, cmd, app, window, params):
+        target = self.x11.target(app.pid, self.titled(window.node), self.bounds(window.node))
+        if cmd == 'screenshot':
+            png, geometry = self.x11.screenshot(target)
+            window.capture = (target.id, geometry)
+            return {'meta': {'format': 'png', 'width': geometry[2], 'height': geometry[3], 'size': len(png),
+                             'title': self.titled(window.node)}, 'data': self.x11.encode(png)}
+        self.check_deadline()
+        if cmd == 'pressKey':
+            self.x11.press(target, params['key'], params.get('modifiers', []))
+            window.capture = None
+            return {'pressed': True, 'dispatchMode': 'keyboard'}
+
+        def position(point):
+            if isinstance(point, str):
+                rect = self.bounds(self.reference(window, point))
+                if rect is None:
+                    raise Failure('The Linux control is not visible.')
+                return rect[0] + rect[2] // 2, rect[1] + rect[3] // 2
+            current = self.x11.geometry(target)
+            if not isinstance(point, dict) or not window.capture or (target.id, current) != window.capture:
+                raise Failure('Take a fresh screenshot of the target X11 window before using coordinates.')
+            x, y = point.get('x'), point.get('y')
+            if any(isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) for value in (x, y)) or (
+                    not 0 <= x < current[2] or not 0 <= y < current[3]):
+                raise Failure('Supply a point inside the target X11 window.')
+            return current[0] + int(x), current[1] + int(y)
+
+        if cmd == 'clickPoint':
+            point = position(params['point'])
+            if not params.get('mouseOnly') and self.click_accessible_point(window, point):
+                window.capture = None
+                return {'clicked': True, 'dispatchMode': 'ax'}
+            self.check_deadline()
+            self.x11.drag(target, point, point, 0)
+            window.capture = None
+            return {'clicked': True, 'dispatchMode': 'mouse'}
+        start, end = position(params['from']), position(params['to'])
+        self.check_deadline()
+        self.x11.drag(target, start, end, params['durationMs'])
+        window.capture = None
+        return {'dragged': True, 'dispatchMode': 'mouse'}
+
+
+def main():
+    global remote_errors
+    desktop = None
+    failure = None
+    try:
+        import gi
+        gi.require_version('Atspi', '2.0')
+        from gi.repository import Atspi, GLib
+        remote_errors += (GLib.Error,)
+        if Atspi.init() not in (0, 1):
+            raise RuntimeError('AT-SPI could not initialize')
+        Atspi.set_timeout(1200, 4000)
+        desktop = Desktop(Atspi, X11.open(), context=GLib.MainContext.default())
+    except (ImportError, ValueError):
+        failure = 'Install the system Python GObject bindings and the Atspi 2.0 introspection package.'
+    except remote_errors:
+        failure = 'Start Mearl from the logged-in Linux desktop with its D-Bus and AT-SPI sessions available.'
+    for line in sys.stdin:
+        try:
+            request = json.loads(line)
+            identifier = request['id']
+        except (ValueError, KeyError, TypeError):
+            continue
+        try:
+            if failure:
+                raise Failure(failure)
+            result = desktop.perform(request.get('command'), request.get('params', {}), request.get('deadline'))
+            reply = {'id': identifier, 'result': result}
+        except Failure as error:
+            reply = {'id': identifier, 'error': str(error), 'precondition': error.precondition}
+        except Exception as error:
+            reply = {'id': identifier, 'error': f'The Linux helper could not confirm the operation: {error}'}
+        print(json.dumps(reply, ensure_ascii=True, allow_nan=False), flush=True)
+
+
+if __name__ == '__main__':
+    main()

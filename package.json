@@ -1,20 +1,38 @@
 {
   "name": "@mearl/provider-desktop",
   "version": "0.1.0",
-  "description": "Control native macOS application windows with Mearl",
+  "description": "Control native macOS, Windows and Linux windows with Mearl",
   "type": "module",
-  "os": ["darwin"],
-  "engines": { "node": ">=20.18.0" },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/mearlhq/provider-desktop.git"
+  },
+  "publishConfig": {
+    "access": "public",
+    "registry": "https://registry.npmjs.org/"
+  },
+  "os": [
+    "darwin",
+    "win32",
+    "linux"
+  ],
+  "engines": {
+    "node": ">=20.18.0"
+  },
   "packageManager": "pnpm@10.34.5",
-  "bin": { "mearl-desktop-helper": "dist/desktop-helper" },
-  "files": ["dist", "README.md", "README.en.md"],
+  "files": [
+    "dist",
+    "README.md",
+    "README.en.md"
+  ],
   "scripts": {
     "typecheck": "tsc --noEmit",
-    "build": "tsc && swiftc -parse-as-library -O -target $(uname -m)-apple-macos14.0 native/Desktop.swift -o dist/desktop-helper"
+    "build": "tsc && node scripts/build-native.mjs",
+    "prepack": "node scripts/prepack.mjs"
   },
   "dependencies": {
-    "@mearl/browser-core": "3.3.0",
-    "@mearl/provider": "3.3.0"
+    "@mearl/browser-core": "3.5.0",
+    "@mearl/provider": "3.5.0"
   },
   "devDependencies": {
     "@types/node": "^24.9.0",
@@ -28,14 +46,31 @@
       "entry": "./dist/runtime.js",
       "browserType": {
         "name": "桌面 App",
-        "locales": { "en": { "name": "Desktop App" } },
+        "openOperations": [
+          "launch",
+          "attach"
+        ],
+        "locales": {
+          "en": {
+            "name": "Desktop App"
+          }
+        },
         "inputSchema": {
           "type": "object",
           "properties": {
-            "appId": { "type": "string", "minLength": 1, "maxLength": 256 },
-            "attachExisting": { "type": "boolean" }
+            "appId": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256
+            },
+            "background": {
+              "type": "boolean",
+              "default": true
+            }
           },
-          "required": ["appId"],
+          "required": [
+            "appId"
+          ],
           "additionalProperties": false
         },
         "dynamicLaunchForm": true,
@@ -43,16 +78,35 @@
           "inputSchema": {
             "type": "object",
             "properties": {
-              "appId": { "type": "string", "title": "App Bundle ID" },
-              "attachExisting": { "type": "boolean", "title": "接入已运行的 App" }
+              "appId": {
+                "type": "string",
+                "title": "App 标识",
+                "locales": {
+                  "en": {
+                    "title": "App identifier"
+                  }
+                }
+              },
+              "background": {
+                "type": "boolean",
+                "title": "在后台启动",
+                "default": true,
+                "locales": {
+                  "en": {
+                    "title": "Launch in background"
+                  }
+                }
+              }
             },
-            "required": ["appId"],
+            "required": [
+              "appId"
+            ],
             "additionalProperties": false
           }
         },
         "help": [
-          "需要 macOS 14 或更高版本。允许运行 Mearl Provider 的进程访问辅助功能，截图还需要屏幕录制权限。",
-          "在 browser_manage launch 的 providerOptions 中传入 appId。用 attachExisting: true 接入已运行的 App。",
+          "macOS 需要 14 或更高版本和辅助功能权限，截图需要屏幕录制权限。Windows 和 Linux 需要以当前桌面用户运行。Linux 需要 AT-SPI 和系统 Python。",
+          "使用 browser_manage launch 启动 App，使用 browser_manage attach 接入已运行的 App。通过 providerOptions.appId 指定 App。macOS 使用 Bundle ID 或 pid:<数字>。Windows 使用 exe 名称或绝对路径。Linux 可使用可执行文件名、绝对路径或 pid:<数字>。",
           "用 tab_list 查看 App 窗口，使用返回的 tabId 获取快照或操作控件。"
         ]
       }

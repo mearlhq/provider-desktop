@@ -2,25 +2,46 @@
 
 [简体中文](README.md) | [English](README.en.md)
 
-在 macOS 上通过 Mearl 打开或接入原生 App。每个 App 实例有一个 `browserId`，每个可访问的窗口有自己的 `tabId`。
+通过 Mearl 控制 macOS、Windows 和 Linux 原生 App。每个 App 实例有一个 `browserId`，每个可访问的窗口有自己的 `tabId`。
 
-## 安装和使用
+## 安装和接入
 
-需要 macOS 14 或更高版本、Swift 命令行工具和支持 Provider 协议 3 的 Mearl。允许运行 Provider 的宿主访问「隐私与安全性 → 辅助功能」。窗口截图还需要屏幕录制权限。
+发行包包含 macOS Universal 2、Windows 和 Linux helper。安装需要 Node.js 20.18 或更新版本及 Mearl 3.5.0 或更新版本。
 
 ```sh
-pnpm install --frozen-lockfile
-pnpm build
-pnpm pack
-npx @mearl/setup provider install "@mearl/provider-desktop@file:$PWD/mearl-provider-desktop-0.1.0.tgz"
+npx @mearl/setup provider install @mearl/provider-desktop
+```
+
+- **macOS 14 或更新版本**。允许运行 Provider 的宿主访问「隐私与安全性 → 辅助功能」。截图和预览还需要屏幕录制权限。可用 Bundle ID 选择 App，例如 `com.apple.calculator`。同一个 Bundle ID 有多个实例时，在 App 选择器里选对应的进程，或用 `pid:<数字>` 接入。
+- **Windows**。在当前登录用户的交互式桌面运行 Mearl。用 exe 名称或本地绝对路径接入 App。Windows helper 使用随系统提供的 Windows PowerShell 和 UI Automation。普通权限进程可操作同一用户、同一权限级别的 App。系统安全桌面和权限更高的窗口由 Windows 管理。
+- **Linux**。从当前登录用户的图形会话启动 Mearl，以继承会话的 D-Bus 和显示环境。需要系统 Python 3.9+、PyGObject 和 AT-SPI。在 Debian 或 Ubuntu 上可运行 `sudo apt install at-spi2-core python3-gi gir1.2-atspi-2.0`。X11 下可额外安装 `python3-xlib`。用 `pid:<数字>` 接入运行中的 App，也可以填写可执行文件名或绝对路径。
+
+浏览器管理器可选择已安装的 macOS App、正在运行的 Windows 或 Linux App，也可手动填写。CLI 示例使用 macOS App 的 Bundle ID。
+
+```sh
 mearl browser_manage --local --payload '{"operation":"launch","provider":"desktop","providerOptions":{"appId":"com.apple.calculator"}}'
 mearl tab_list --browser '<browserId>'
 mearl page_snapshot --browser '<browserId>' --payload '{"tabId":1}'
 mearl page_click --browser '<browserId>' --payload '{"tabId":1,"selector":"<快照中的 @eN>"}'
 ```
 
-用 `attachExisting: true` 只接入已经运行的 App。`detach` 断开连接并保留 App。`close` 对 Provider 启动的实例发送正常退出请求，等待 App 确认退出。
+用 `browser_manage attach` 接入已运行的 App。`detach` 保留 App；`close` 请求退出由 Provider 启动的 App。`tab_close` 向选定窗口发送关闭请求。App 打开确认窗口时，先重新枚举窗口或获取快照，再处理确认。
 
-`page_snapshot` 读取窗口的无障碍树。`page_click` 可操作支持原生 Press 的控件，也可点击前台窗口完整截图中的像素坐标。`page_type` 支持可写的文本控件。可用 `page_screenshot` 截取目标窗口。使用实际返回的 `tabId` 和本次快照中的 `@eN`。
+## 操作与焦点
 
-如果自动启动的 Provider 没有辅助功能权限，可在已授权的终端运行 `node dist/runtime.js`，然后从另一终端调用 Mearl。完成本地注册并退出 TextEdit 后，`node tests/verify.mjs` 用临时文件验证窗口快照、输入、截图和退出。
+- `page_snapshot` 的 `full` 模式读取 macOS 无障碍树、Windows UI Automation 树或 Linux AT-SPI 树。可访问的菜单项、下拉框、弹窗和文件选择器使用普通控件引用。菜单打开后重新获取快照来查找菜单项。
+- `page_click` 通过 `@eN` 调用控件支持的动作。使用截图坐标时，`auto` 模式优先尝试结构化操作。物理点击要求目标窗口在前台，且点击位置无遮挡。
+- `page_type` 写入可编辑控件。`page_scroll` 使用控件暴露的垂直滚动条。多处可滚动时，用 `@eN` 指定控件或滚动容器。
+- `page_wait` 可等待文本、快照引用的状态或指定时长。`page_press` 支持常用键，可用 macOS 的确认或取消无障碍动作处理部分窗口。物理按键和拖动要求目标窗口在前台。坐标拖动也需要当前窗口的截图。
+- macOS 默认后台启动并优先使用无障碍动作。需要物理点击、按键或拖动时，Provider 会尝试将对应的 `tabId` 窗口带到前台，检查焦点后再发送输入。截图坐标还需要匹配当前窗口位置。Mearl 菜单栏可以暂停或恢复操作，暂停期间仍可读取快照和查看预览。选择「显示窗口预览」才会采集最近操作的窗口，关闭小窗即停止采集。
+- Windows 默认请求以最小化方式启动，具体表现取决于 App。需要操作可见窗口时可用 `background: false` 启动，或先将窗口带到前台。Windows 截图由 App 响应系统窗口捕获请求，部分硬件渲染应用可能返回空白。
+- Linux 在 X11 和 Wayland 下都可通过 AT-SPI 枚举窗口、读取结构、点击控件、输入和滚动。后台操作和关闭窗口取决于 App 暴露的动作。默认启动不请求前台激活，窗口是否抢焦点由桌面环境和 App 决定。
+- X11 的窗口截图和物理键鼠输入都需要兼容 EWMH 的窗口管理器。截图需要 Composite 扩展，物理输入需要 XTEST，且要求目标窗口已在前台。Wayland 下可继续使用 `@eN` 操作，截图和物理键鼠动作会返回不支持的提示。
+
+自绘控件的结构化覆盖取决于 App 提供的无障碍信息。Windows 后端、Intel Mac 和 macOS 新用户首次授权仍待实际设备验证。
+
+## 从源码构建
+
+在安装 Swift 命令行工具的 Mac 上运行 `pnpm install --frozen-lockfile` 和 `npm pack`。打包会编译并签入两个 macOS 架构，保留 helper 的可执行权限，并将 Windows 和 Linux helper 放进同一归档。用 `node tests/verify-package.mjs <归档路径>` 验证文件、架构和本地签名。Windows 和 Linux 上可运行 `pnpm build` 生成本机产物，再运行 `npm pack --ignore-scripts` 打包本机使用的归档。
+
+macOS helper 使用临时签名。受管 Mac 的签名和分发策略需在目标环境验证。

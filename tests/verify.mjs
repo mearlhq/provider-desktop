@@ -16,12 +16,16 @@ function mearl(action, payload, browser) {
 
 let browserId;
 let owned = false;
+let tabId;
 try {
   writeFileSync(file, 'Fixture for Mearl\n');
-  const started = mearl('browser_manage', { operation: 'launch', provider: 'desktop', providerOptions: { appId } });
+  const started = mearl('browser_manage', {
+    operation: 'launch',
+    provider: process.env.MEARL_DESKTOP_TEST_PROVIDER ?? 'desktop',
+    providerOptions: { appId, background: false },
+  });
   browserId = started.browserId;
   owned = started.ownership === 'owned';
-  assert(owned, 'Quit TextEdit before running this smoke test.');
   execFileSync('open', ['-b', appId, file]);
 
   let target;
@@ -32,7 +36,7 @@ try {
     if (!target) await new Promise(resolve => setTimeout(resolve, 150));
   }
   assert(target, `Expected the fixture window, received ${JSON.stringify(tabs)}`);
-  const { tabId } = target;
+  ({ tabId } = target);
   const snapshot = mearl('page_snapshot', { tabId }, browserId).snapshot;
   const input = snapshot.split('\n').find(line => line.includes('[textbox') && line.includes('Fixture for Mearl'))?.match(/@e\d+/);
   assert(input, 'Snapshot has the TextEdit document body');
@@ -45,16 +49,27 @@ try {
   const screenshot = mearl('page_screenshot', { tabId }, browserId);
   assert.equal(screenshot.meta.format, 'png');
   assert(screenshot.meta.width >= 420);
-  const click = mearl('page_click', { tabId, point: {
+  const click = mearl('page_click', { tabId, clickMode: 'mouse', observe: false, point: {
     x: Math.floor(screenshot.meta.width / 2), y: Math.floor(screenshot.meta.height / 2),
   } }, browserId);
   assert.equal(click.clicked, true);
+  assert.equal(click.dispatchMode, 'mouse');
+  const dragScreenshot = mearl('page_screenshot', { tabId }, browserId);
+  const x = Math.floor(dragScreenshot.meta.width / 2);
+  const y = Math.floor(dragScreenshot.meta.height / 2);
+  const drag = mearl('page_drag', {
+    tabId, from: { x, y }, to: { x: x + 30, y }, dragMode: 'mouse', observe: false,
+  }, browserId);
+  assert.equal(drag.dragged, true);
   assert.throws(() => mearl('page_eval', { tabId, expression: '1' }, browserId), /page_eval/);
-  mearl('browser_manage', { operation: 'close' }, browserId);
-  browserId = undefined;
-  console.log('Desktop CLI verified launch, tab list, snapshot, type, screenshot, coordinate click, unsupported action, and close.');
+  mearl('tab_close', { tabId }, browserId);
+  tabId = undefined;
+  console.log('Desktop CLI verified launch, tab list, snapshot, type, screenshot, physical click and drag, unsupported action, and window close.');
 } finally {
   if (browserId) {
+    if (!owned && tabId) {
+      try { mearl('tab_close', { tabId }, browserId); } catch { /* Preserve the test failure. */ }
+    }
     try { mearl('browser_manage', { operation: owned ? 'close' : 'detach' }, browserId); } catch { /* Preserve the test failure. */ }
   }
   rmSync(dir, { recursive: true, force: true });

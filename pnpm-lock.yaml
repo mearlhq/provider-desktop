@@ -9,11 +9,11 @@ importers:
   .:
     dependencies:
       '@mearl/browser-core':
-        specifier: 3.3.0
-        version: 3.3.0
+        specifier: 3.5.0
+        version: 3.5.0
       '@mearl/provider':
-        specifier: 3.3.0
-        version: 3.3.0
+        specifier: 3.5.0
+        version: 3.5.0
     devDependencies:
       '@types/node':
         specifier: ^24.9.0
@@ -24,18 +24,18 @@ importers:
 
 packages:
 
-  '@mearl/browser-core@3.3.0':
-    resolution: {integrity: sha512-Td/gpD90bM1g43NiunEVCH9nGMlDlJKX9cKwuEGGiMcxue+i93BGQVlOxkIK2Xe2VkgSiKpWeekM5Rbc1NqruQ==}
+  '@mearl/browser-core@3.5.0':
+    resolution: {integrity: sha512-65xuZWP6lmte/gjdrA/zwSEGqMd8c2yaS3s0gc6scBMQjGQM4N1892WOpssNKxVdHUboPgw5KbbaOggfJpiRQg==}
 
-  '@mearl/daemon-core@3.3.0':
-    resolution: {integrity: sha512-UygmcmF5U6opPiuEOPrI63giPnfMjkgg3vJc5HB5u83cT/tchm+DDE/K/rLJoLaO1zmhrHZTFrqYAI6TZ0sKXA==}
+  '@mearl/daemon-core@3.5.0':
+    resolution: {integrity: sha512-kF4dFS5ifYBDjMXKqbxPsVrKdyvXRqvmIL7atDTqMgQ+r6AQSl4MEg0iTPas6n0L56AZK+1oICYBLZzNnA2Hhg==}
     engines: {node: '>=20.18.0'}
 
-  '@mearl/preset@3.3.0':
-    resolution: {integrity: sha512-ZVhagEG5wtOPSePaVFlnou+urc2w2ZNdIh2OpZL7EurZY7JTFwFV6XvAUY0geny6WrpoxJ9BIJSG25EGe/MCqA==}
+  '@mearl/preset@3.5.0':
+    resolution: {integrity: sha512-2/xTrHTCGgJLlSJjJ7HDEmUt76zAF2++BzgJQU+aUzeAb3hNVQt+NGJ1YEMRaXM4GoZ1zFU8jIBsFzKsnTat5w==}
 
-  '@mearl/provider@3.3.0':
-    resolution: {integrity: sha512-Zbm1WWm1yJQlFVRdxL9xTq04S4YIWHbCnKSMkNbfo8haok8vJkTp6AaMFkwhxqQ5q7CRfu12SR+uDRFnd5vg1Q==}
+  '@mearl/provider@3.5.0':
+    resolution: {integrity: sha512-zFjlO8K+7Vr4Q6d7M9KkPMECQh3FJ22FF0KIZlNNbbRW/yY+F7N8AtA7Ssara2SUP3k70qqd36AJKhVVOs76+g==}
     engines: {node: '>=20.18.0'}
 
   '@types/node@24.19.4':
@@ -56,20 +56,20 @@ packages:
 
 snapshots:
 
-  '@mearl/browser-core@3.3.0': {}
+  '@mearl/browser-core@3.5.0': {}
 
-  '@mearl/daemon-core@3.3.0':
+  '@mearl/daemon-core@3.5.0':
     dependencies:
-      '@mearl/preset': 3.3.0
+      '@mearl/preset': 3.5.0
 
-  '@mearl/preset@3.3.0':
+  '@mearl/preset@3.5.0':
     dependencies:
       semver: 7.8.6
 
-  '@mearl/provider@3.3.0':
+  '@mearl/provider@3.5.0':
     dependencies:
-      '@mearl/browser-core': 3.3.0
-      '@mearl/daemon-core': 3.3.0
+      '@mearl/browser-core': 3.5.0
+      '@mearl/daemon-core': 3.5.0
 
   '@types/node@24.19.4':
     dependencies:
