@@ -11,6 +11,15 @@ using System.Threading;
 public static class MearlWin32 {
     [StructLayout(LayoutKind.Sequential)] public struct Rect { public int Left, Top, Right, Bottom; }
     [StructLayout(LayoutKind.Sequential)] public struct Point { public int X, Y; }
+    [StructLayout(LayoutKind.Sequential)] public struct MouseInput { public int dx, dy; public uint mouseData, dwFlags, time; public UIntPtr dwExtraInfo; }
+    [StructLayout(LayoutKind.Sequential)] public struct KeybdInput { public ushort wVk, wScan; public uint dwFlags, time; public UIntPtr dwExtraInfo; }
+    [StructLayout(LayoutKind.Sequential)] public struct HardwareInput { public uint uMsg; public ushort wParamL, wParamH; }
+    [StructLayout(LayoutKind.Explicit)] public struct InputUnion {
+        [FieldOffset(0)] public MouseInput mi;
+        [FieldOffset(0)] public KeybdInput ki;
+        [FieldOffset(0)] public HardwareInput hi;
+    }
+    [StructLayout(LayoutKind.Sequential)] public struct Input { public uint type; public InputUnion u; }
     [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
     [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hwnd);
@@ -22,6 +31,7 @@ public static class MearlWin32 {
     [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr hwnd, IntPtr dc, uint flags);
     [DllImport("user32.dll")] private static extern void mouse_event(uint flags, uint x, uint y, uint data, UIntPtr extra);
     [DllImport("user32.dll")] private static extern void keybd_event(byte key, byte scan, uint flags, UIntPtr extra);
+    [DllImport("user32.dll", SetLastError = true)] private static extern uint SendInput(uint nInputs, Input[] pInputs, int cbSize);
     [DllImport("user32.dll")] private static extern short GetAsyncKeyState(int key);
     public static bool ContainsPoint(IntPtr window, int x, int y) {
         var hit = WindowFromPoint(new Point { X = x, Y = y });
@@ -48,15 +58,49 @@ public static class MearlWin32 {
         } finally { mouse_event(4, 0, 0, 0, UIntPtr.Zero); }
         return true;
     }
+    private static bool CanSendKeys(IntPtr window) {
+        return GetForegroundWindow() == window && GetAsyncKeyState(16) >= 0 && GetAsyncKeyState(17) >= 0 &&
+            GetAsyncKeyState(18) >= 0 && GetAsyncKeyState(91) >= 0 && GetAsyncKeyState(92) >= 0;
+    }
     public static bool Press(IntPtr window, byte key, byte[] modifiers) {
-        if (GetForegroundWindow() != window || GetAsyncKeyState(16) < 0 || GetAsyncKeyState(17) < 0 ||
-            GetAsyncKeyState(18) < 0 || GetAsyncKeyState(91) < 0 || GetAsyncKeyState(92) < 0) return false;
+        if (!CanSendKeys(window)) return false;
         foreach (byte modifier in modifiers) keybd_event(modifier, 0, 0, UIntPtr.Zero);
         try {
             keybd_event(key, 0, 0, UIntPtr.Zero);
             keybd_event(key, 0, 2, UIntPtr.Zero);
         } finally {
             for (int i = modifiers.Length - 1; i >= 0; i--) keybd_event(modifiers[i], 0, 2, UIntPtr.Zero);
+        }
+        return true;
+    }
+    public static bool TypeText(IntPtr window, string text) {
+        if (!CanSendKeys(window)) return false;
+        if (string.IsNullOrEmpty(text)) return true;
+        int cbSize = Marshal.SizeOf(typeof(Input));
+        var batch = new System.Collections.Generic.List<Input>(128);
+        for (int i = 0; i < text.Length; i++) {
+            char ch = text[i];
+            if (ch == '\r') {
+                if (i + 1 < text.Length && text[i + 1] == '\n') i++;
+                batch.Add(new Input { type = 1, u = new InputUnion { ki = new KeybdInput { wVk = 0x0D } } });
+                batch.Add(new Input { type = 1, u = new InputUnion { ki = new KeybdInput { wVk = 0x0D, dwFlags = 2 } } });
+            } else if (ch == '\n') {
+                batch.Add(new Input { type = 1, u = new InputUnion { ki = new KeybdInput { wVk = 0x0D } } });
+                batch.Add(new Input { type = 1, u = new InputUnion { ki = new KeybdInput { wVk = 0x0D, dwFlags = 2 } } });
+            } else if (ch == '\t') {
+                batch.Add(new Input { type = 1, u = new InputUnion { ki = new KeybdInput { wVk = 0x09 } } });
+                batch.Add(new Input { type = 1, u = new InputUnion { ki = new KeybdInput { wVk = 0x09, dwFlags = 2 } } });
+            } else {
+                batch.Add(new Input { type = 1, u = new InputUnion { ki = new KeybdInput { wScan = (ushort)ch, dwFlags = 4 } } });
+                batch.Add(new Input { type = 1, u = new InputUnion { ki = new KeybdInput { wScan = (ushort)ch, dwFlags = 6 } } });
+            }
+            if (batch.Count >= 32 || i == text.Length - 1) {
+                if (!CanSendKeys(window)) return false;
+                var arr = batch.ToArray();
+                if (SendInput((uint)arr.Length, arr, cbSize) != arr.Length) return false;
+                batch.Clear();
+                if (i < text.Length - 1) Thread.Sleep(5);
+            }
         }
         return true;
     }
@@ -174,11 +218,93 @@ function Get-Pattern($element, $pattern) {
     if ($element.TryGetCurrentPattern($pattern, [ref]$value)) { return $value }
 }
 
+function Get-ControlText($element) {
+    $value = Get-Pattern $element ([System.Windows.Automation.ValuePattern]::Pattern)
+    if ($value -and $value.Current.Value) { return [string]$value.Current.Value }
+    $textPattern = Get-Pattern $element ([System.Windows.Automation.TextPattern]::Pattern)
+    if ($textPattern) {
+        try {
+            $range = $textPattern.DocumentRange
+            if ($range) { return [string]$range.GetText(1000) }
+        } catch {}
+    }
+    return $null
+}
+
+function Set-ControlText($element, $params, $window) {
+    if (!$element.Current.IsEnabled) { Fail 'The Windows control is disabled.' }
+    $text = [string]$params.text
+    $value = Get-Pattern $element ([System.Windows.Automation.ValuePattern]::Pattern)
+    if ($value -and !$value.Current.IsReadOnly) {
+        if ($element.Current.IsPassword -and !$params.clearFirst) { Fail 'Use clearFirst to replace a password field.' }
+        $value.SetValue($(if ($params.clearFirst) { $text } else { $value.Current.Value + $text }))
+        return @{ typed = $true; textLength = $text.Length; dispatchMode = 'uia' }
+    }
+    $textPattern = Get-Pattern $element ([System.Windows.Automation.TextPattern]::Pattern)
+    $controlType = $element.Current.ControlType
+    $editableType = ($controlType -eq [System.Windows.Automation.ControlType]::Document) -or ($controlType -eq [System.Windows.Automation.ControlType]::Edit)
+    if (!$textPattern -and !$editableType) { Fail 'The Windows control has no writable value.' }
+    if ($textPattern) {
+        try {
+            $ro = $textPattern.DocumentRange.GetAttributeValue([System.Windows.Automation.TextPattern]::IsReadOnlyAttribute)
+            if ($ro -is [bool] -and $ro) { Fail 'The Windows control is read-only.' }
+        } catch {}
+    }
+    if ($element.Current.IsPassword -and !$params.clearFirst) { Fail 'Use clearFirst to replace a password field.' }
+    if ([MearlWin32]::GetForegroundWindow() -ne $window.hwnd) {
+        [void][MearlWin32]::SetForegroundWindow($window.hwnd)
+        for ($i = 0; $i -lt 10 -and [MearlWin32]::GetForegroundWindow() -ne $window.hwnd; $i++) { Start-Sleep -Milliseconds 15 }
+    }
+    if ([MearlWin32]::GetForegroundWindow() -ne $window.hwnd) {
+        Fail 'Typing into this Windows control requires the target window in the foreground.'
+    }
+    try { $element.SetFocus() } catch {}
+    Start-Sleep -Milliseconds 30
+    if ($params.clearFirst) {
+        if (![MearlWin32]::Press($window.hwnd, 65, [byte[]]@(17))) {
+            Fail 'Typing into this Windows control requires the target window in the foreground and no physical modifier keys held.'
+        }
+        Start-Sleep -Milliseconds 20
+        if (![MearlWin32]::Press($window.hwnd, 8, [byte[]]@())) {
+            Fail 'Typing into this Windows control requires the target window in the foreground and no physical modifier keys held.'
+        }
+        Start-Sleep -Milliseconds 20
+    } elseif ($text.Length -gt 0) {
+        [void][MearlWin32]::Press($window.hwnd, 35, [byte[]]@(17))
+        Start-Sleep -Milliseconds 20
+    }
+    if ($text.Length -gt 0 -and ![MearlWin32]::TypeText($window.hwnd, $text)) {
+        Fail 'Typing into this Windows control requires the target window in the foreground and no physical modifier keys held.'
+    }
+    if ($text.Length -gt 0 -and !$element.Current.IsPassword) {
+        $prevLen = -1
+        $stable = 0
+        for ($i = 0; $i -lt 30; $i++) {
+            Start-Sleep -Milliseconds 35
+            $cur = Get-ControlText $element
+            $curLen = if ($cur) { $cur.Length } else { 0 }
+            if ($curLen -eq $prevLen -and $curLen -gt 0) {
+                $stable++
+                if ($stable -ge 2) { break }
+            } else {
+                $prevLen = $curLen
+                $stable = 0
+            }
+        }
+    }
+    return @{ typed = $true; textLength = $text.Length; dispatchMode = 'keyboard' }
+}
+
+function Owns-Handle([IntPtr]$handle, $window) {
+    return $handle -eq [IntPtr]::Zero -or $handle -eq $window.hwnd -or
+        [MearlWin32]::GetAncestor($handle, 2) -eq $window.hwnd -or
+        [MearlWin32]::GetAncestor($handle, 3) -eq $window.hwnd
+}
+
 function Read-Node($element, $window, $state, [int]$depth) {
     if ($depth -gt $state.depth -or $state.count -ge $state.max) { $state.truncated = $true; return }
     $info = $element.Current
-    if ($info.NativeWindowHandle -ne 0 -and $info.NativeWindowHandle -ne $window.hwnd.ToInt64() -and
-        [MearlWin32]::GetAncestor([IntPtr]$info.NativeWindowHandle, 2) -ne $window.hwnd) { return }
+    if ($info.NativeWindowHandle -ne 0 -and !(Owns-Handle ([IntPtr]$info.NativeWindowHandle) $window)) { return }
     $state.count++
     $script:nextRef++
     $ref = '@e' + $script:nextRef
@@ -189,9 +315,8 @@ function Read-Node($element, $window, $state, [int]$depth) {
     if ($name.Length -gt 1000) { $name = $name.Substring(0, 1000) }
     $node = @{ ref = $ref; role = $role; name = [string]$name; disabled = !$info.IsEnabled; focused = $info.HasKeyboardFocus }
     if (!$info.IsPassword) {
-        $value = Get-Pattern $element ([System.Windows.Automation.ValuePattern]::Pattern)
-        if ($value -and $value.Current.Value) {
-            $raw = $value.Current.Value
+        $raw = Get-ControlText $element
+        if ($raw) {
             $node.value = $raw.Substring(0, [Math]::Min($raw.Length, 1000))
         }
     }
@@ -212,7 +337,7 @@ function Within-Window($element, $window) {
         for ($count = 0; $element -and $count -lt 96; $count++) {
             if ($element.Equals($window.element)) { return $true }
             $handle = $element.Current.NativeWindowHandle
-            if ($handle -ne 0 -and [MearlWin32]::GetAncestor([IntPtr]$handle, 2) -ne $window.hwnd) { return $false }
+            if ($handle -ne 0 -and !(Owns-Handle ([IntPtr]$handle) $window)) { return $false }
             $element = $script:walker.GetParent($element)
         }
     } catch [System.Windows.Automation.ElementNotAvailableException] {}
@@ -370,8 +495,8 @@ function Test-Control($params, $window) {
             if ($params.text) {
                 $values = @([string]$info.Name)
                 if (!$info.IsPassword) {
-                    $value = Get-Pattern $element ([System.Windows.Automation.ValuePattern]::Pattern)
-                    if ($value) { $values += [string]$value.Current.Value }
+                    $raw = Get-ControlText $element
+                    if ($raw) { $values += $raw }
                 }
                 foreach ($text in $values) {
                     if (($params.exact -and $text -ceq $params.text) -or
@@ -465,13 +590,9 @@ function Invoke-Request([string]$command, $params) {
         }
         'type' {
             $element = Get-Reference $window $params.ref
-            $value = Get-Pattern $element ([System.Windows.Automation.ValuePattern]::Pattern)
-            if (!$element.Current.IsEnabled -or !$value -or $value.Current.IsReadOnly) { Fail 'The Windows control has no writable value.' }
-            if ($element.Current.IsPassword -and !$params.clearFirst) { Fail 'Use clearFirst to replace a password field.' }
-            $text = [string]$params.text
-            $value.SetValue($(if ($params.clearFirst) { $text } else { $value.Current.Value + $text }))
+            $result = Set-ControlText $element $params $window
             $window.capture = $null
-            return @{ typed = $true; textLength = $text.Length }
+            return $result
         }
         'scroll' {
             $result = Scroll-Window $params $window

@@ -51,7 +51,7 @@ If that Chrome instance has remote debugging enabled, use `browser_manage attach
 - On Linux, AT-SPI supports window enumeration, snapshots, control clicks, typing, and scrolling on X11 and Wayland. A snapshot containing only the window frame includes `warnings`. Use the browser extension or CDP to read web page content. Background actions and window closing depend on what the app exposes. The default launch does not request activation. The desktop and app decide whether the new window takes focus.
 - X11 window screenshots and physical input require an EWMH-compatible window manager and a unique X11 match for the AT-SPI window. Screenshots use Composite. Physical input requires XTEST and the target window in the foreground. On Wayland, use `@eN` control refs. Screenshot and physical input actions return an unsupported-action message.
 
-Structured action coverage depends on the app's accessibility implementation. Windows, Intel Macs, and first-run permission prompts on a fresh macOS account still need device verification.
+Structured action coverage depends on the app's accessibility implementation. Launch, attach, snapshots, structured and mouse clicks, typing, keyboard shortcuts, screenshots, drags, modal dialogs, and window closing have been verified on Windows Server 2022; Intel Macs and first-run permission prompts on a fresh macOS account still need device verification.
 
 ### Background keystrokes on macOS
 
