@@ -1,6 +1,6 @@
 {
   "name": "@mearl/provider-desktop",
-  "version": "0.1.3",
+  "version": "0.1.4",
   "description": "Control native macOS, Windows and Linux windows with Mearl",
   "license": "Apache-2.0",
   "type": "module",
@@ -33,8 +33,8 @@
     "prepack": "node scripts/prepack.mjs"
   },
   "dependencies": {
-    "@mearl/browser-core": "3.5.0",
-    "@mearl/provider": "3.5.0"
+    "@mearl/browser-core": "3.5.6",
+    "@mearl/provider": "3.5.6"
   },
   "devDependencies": {
     "@types/node": "^24.9.0",
