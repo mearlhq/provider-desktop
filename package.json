@@ -43,20 +43,15 @@
   "mearl": {
     "provider": {
       "providerId": "desktop",
-      "name": "Desktop App",
+      "name": "Desktop",
       "protocolVersion": 3,
       "entry": "./dist/runtime.js",
       "browserType": {
-        "name": "桌面 App",
+        "name": "Desktop",
         "openOperations": [
           "launch",
           "attach"
         ],
-        "locales": {
-          "en": {
-            "name": "Desktop App"
-          }
-        },
         "inputSchema": {
           "type": "object",
           "properties": {
