@@ -3,7 +3,9 @@ from __future__ import annotations
 import json
 import math
 import os
+import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import time
@@ -13,6 +15,184 @@ from pathlib import Path
 from linux_x11 import Failure, X11
 
 remote_errors = (RuntimeError, OSError)
+
+DESKTOP_SESSION_PROCESSES = frozenset({
+    'gnome-shell', 'gnome-session-b', 'kwin_wayland', 'kwin_x11', 'plasmashell',
+    'xfce4-session', 'mate-session', 'cinnamon', 'sway', 'Hyprland', 'openbox', 'i3', 'lxqt-session',
+})
+GRAPHICAL_SESSION_KEYS = (
+    'DISPLAY', 'WAYLAND_DISPLAY', 'XAUTHORITY', 'DBUS_SESSION_BUS_ADDRESS',
+    'XDG_RUNTIME_DIR', 'XDG_SESSION_TYPE', 'XDG_CURRENT_DESKTOP', 'XDG_SESSION_DESKTOP',
+    'XDG_DATA_DIRS', 'XDG_CONFIG_DIRS', 'LANG', 'LC_ALL',
+    'http_proxy', 'https_proxy', 'HTTP_PROXY', 'HTTPS_PROXY',
+    'no_proxy', 'NO_PROXY', 'all_proxy', 'ALL_PROXY',
+)
+EPHEMERAL_TMP_KEYS = ('TMPDIR', 'TEMP', 'TMP')
+
+
+def has_graphical_display(env=None):
+    source = os.environ if env is None else env
+    return bool(source.get('DISPLAY') or source.get('WAYLAND_DISPLAY'))
+
+
+def decode_systemd_value(raw_value):
+    if raw_value.startswith("$'") and raw_value.endswith("'") and len(raw_value) >= 3:
+        inner = raw_value[2:-1]
+        try:
+            return bytes(inner, 'utf-8').decode('unicode_escape')
+        except UnicodeDecodeError:
+            return inner
+    if len(raw_value) >= 2 and raw_value[0] == raw_value[-1] and raw_value[0] in ("'", '"'):
+        try:
+            parsed = shlex.split(raw_value)
+            return parsed[0] if len(parsed) == 1 else raw_value[1:-1]
+        except ValueError:
+            return raw_value[1:-1]
+    return raw_value
+
+
+def parse_systemd_environment(text):
+    values = {}
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or '=' not in line:
+            continue
+        key, raw_value = line.split('=', 1)
+        if key not in GRAPHICAL_SESSION_KEYS or not raw_value:
+            continue
+        value = decode_systemd_value(raw_value)
+        if value:
+            values[key] = value
+    return values
+
+
+def read_systemd_user_environment(current_env=None, runner=subprocess.run, uid=None):
+    probe_env = dict(os.environ if current_env is None else current_env)
+    user_id = os.getuid() if uid is None else uid
+    runtime_dir = probe_env.get('XDG_RUNTIME_DIR')
+    discovered_runtime_dir = None
+    if not runtime_dir:
+        candidate = f'/run/user/{user_id}'
+        try:
+            info = os.lstat(candidate)
+            if stat.S_ISDIR(info.st_mode) and info.st_uid == user_id and (info.st_mode & 0o077) == 0:
+                runtime_dir = candidate
+                discovered_runtime_dir = candidate
+                probe_env['XDG_RUNTIME_DIR'] = runtime_dir
+        except OSError:
+            pass
+    discovered_bus = None
+    if not probe_env.get('DBUS_SESSION_BUS_ADDRESS') and runtime_dir:
+        bus_path = os.path.join(runtime_dir, 'bus')
+        try:
+            if stat.S_ISSOCK(os.lstat(bus_path).st_mode):
+                discovered_bus = f'unix:path={bus_path}'
+                probe_env['DBUS_SESSION_BUS_ADDRESS'] = discovered_bus
+        except OSError:
+            pass
+    try:
+        completed = runner(
+            ['systemctl', '--user', 'show-environment'],
+            env=probe_env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=2,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return {}
+    if completed.returncode != 0 or not completed.stdout:
+        return {}
+    parsed = parse_systemd_environment(completed.stdout)
+    if has_graphical_display(parsed):
+        if discovered_runtime_dir:
+            parsed.setdefault('XDG_RUNTIME_DIR', discovered_runtime_dir)
+        if discovered_bus:
+            parsed.setdefault('DBUS_SESSION_BUS_ADDRESS', discovered_bus)
+    return parsed
+
+
+def read_desktop_process_environment(proc_root='/proc', uid=None):
+    user_id = os.getuid() if uid is None else uid
+    root = Path(proc_root)
+    try:
+        entries = sorted(
+            (entry for entry in root.iterdir() if entry.name.isdigit()),
+            key=lambda entry: int(entry.name),
+        )
+    except OSError:
+        return {}
+    for entry in entries:
+        try:
+            if entry.stat().st_uid != user_id:
+                continue
+            comm = (entry / 'comm').read_text(encoding='utf-8', errors='replace').strip()
+            if comm not in DESKTOP_SESSION_PROCESSES:
+                continue
+            raw = (entry / 'environ').read_bytes()
+        except OSError:
+            continue
+        values = {}
+        for item in raw.split(b'\0'):
+            if b'=' not in item:
+                continue
+            key_bytes, value_bytes = item.split(b'=', 1)
+            key = key_bytes.decode('utf-8', errors='ignore')
+            if key not in GRAPHICAL_SESSION_KEYS:
+                continue
+            value = value_bytes.decode('utf-8', errors='ignore')
+            if value:
+                values[key] = value
+        if has_graphical_display(values):
+            return values
+    return {}
+
+
+def discover_graphical_session_env(
+    current_env=None,
+    *,
+    systemd_reader=read_systemd_user_environment,
+    proc_reader=read_desktop_process_environment,
+):
+    env = os.environ if current_env is None else current_env
+    if has_graphical_display(env):
+        return {}
+    for reader in (lambda: systemd_reader(env), proc_reader):
+        discovered = reader()
+        if has_graphical_display(discovered):
+            return discovered
+    return {}
+
+
+def hydrate_graphical_session_env(target_env=None, *, discover=discover_graphical_session_env):
+    env = os.environ if target_env is None else target_env
+    discovered = discover(env)
+    for key, value in discovered.items():
+        if value and not env.get(key):
+            env[key] = value
+    return discovered
+
+
+def is_ephemeral_tmp_subdir(path, system_tmp='/tmp'):
+    if not path or not os.path.isdir(system_tmp):
+        return False
+    try:
+        resolved_tmp = os.path.realpath(system_tmp)
+        resolved_path = os.path.realpath(path)
+    except OSError:
+        return False
+    prefix = resolved_tmp.rstrip(os.sep) + os.sep
+    return resolved_path.startswith(prefix)
+
+
+def sanitize_launch_env(env):
+    cleaned = dict(env)
+    for key in EPHEMERAL_TMP_KEYS:
+        if is_ephemeral_tmp_subdir(cleaned.get(key)):
+            cleaned.pop(key, None)
+    return cleaned
 
 
 def process_start(pid):
@@ -106,6 +286,13 @@ class DesktopLaunchers:
         if self.desktop_entry.get_boolean(entry, 'Terminal'):
             raise Failure('Select a desktop entry for a graphical App that does not require a terminal.')
         context = self.gio.AppLaunchContext()
+        for key in GRAPHICAL_SESSION_KEYS:
+            value = os.environ.get(key)
+            if value:
+                context.setenv(key, value)
+        for key in EPHEMERAL_TMP_KEYS:
+            if is_ephemeral_tmp_subdir(os.environ.get(key)):
+                context.unsetenv(key)
         if background:
             context.unsetenv('XDG_ACTIVATION_TOKEN')
             context.unsetenv('DESKTOP_STARTUP_ID')
@@ -122,7 +309,7 @@ class DesktopLaunchers:
 
 class Desktop:
     def __init__(self, atspi, x11=None, start=process_start, executable=process_executable, name=process_name,
-                 launch=subprocess.Popen, context=None, launchers=None, atspi_error=None):
+                 launch=subprocess.Popen, context=None, launchers=None, atspi_error=None, refresh_session=None):
         self.ax = atspi
         self.x11 = x11
         self.context = context
@@ -132,11 +319,26 @@ class Desktop:
         self.launch_process = launch
         self.launchers = launchers
         self.atspi_error = atspi_error
+        self.refresh_session = refresh_session
         self.apps = {}
         self.children = {}
         self.next_tab = 0
         self.next_ref = 0
         self.deadline = 0
+
+    def ensure_session(self, *, need_atspi=False, need_x11=False):
+        if self.refresh_session is None:
+            return
+        missing_display = not has_graphical_display()
+        missing_atspi = need_atspi and self.ax is None
+        wants_x11 = (
+            need_x11
+            and self.x11 is None
+            and not os.environ.get('WAYLAND_DISPLAY')
+            and os.environ.get('XDG_SESSION_TYPE', '').lower() != 'wayland'
+        )
+        if missing_display or missing_atspi or wants_x11:
+            self.refresh_session(self)
 
     def check_deadline(self):
         if self.deadline and now_ms() >= self.deadline:
@@ -144,6 +346,7 @@ class Desktop:
 
     def roots(self):
         self.check_deadline()
+        self.ensure_session(need_atspi=True)
         if self.atspi_error:
             raise Failure(self.atspi_error)
         if self.context:
@@ -220,6 +423,7 @@ class Desktop:
             if attaching:
                 raise Failure('Use the App picker or pid:<number> to attach to an accessible Linux App.')
             return self.launch_entry(app_id, params.get('background') is not False)
+        self.ensure_session(need_atspi=True, need_x11=True)
         roots = list(self.roots()) if attaching else self.launch_roots()
         matching = [(root, pid, start) for root, pid, start in roots if self.process_matches(app_id, pid)]
         if len(matching) > 1:
@@ -238,7 +442,7 @@ class Desktop:
         if not executable or not os.path.isfile(executable):
             raise Failure('No executable matched. Supply its name on PATH or an absolute executable path.')
 
-        env = os.environ.copy()
+        env = sanitize_launch_env(os.environ)
         if params.get('background') is not False:
             env.pop('XDG_ACTIVATION_TOKEN', None)
             env.pop('DESKTOP_STARTUP_ID', None)
@@ -254,7 +458,8 @@ class Desktop:
     def launch_entry(self, app_id, background):
         if not self.launchers:
             raise Failure('The system Python GIO desktop launcher is unavailable.')
-        if not (os.environ.get('DISPLAY') or os.environ.get('WAYLAND_DISPLAY')):
+        self.ensure_session(need_atspi=True, need_x11=True)
+        if not has_graphical_display():
             raise Failure('Start Mearl in the logged-in user’s graphical session to launch a desktop entry.')
         entry = self.launchers.entry(app_id)
         if entry is None:
@@ -312,6 +517,7 @@ class Desktop:
 
     def app_options(self, operation):
         if operation == 'launch':
+            self.ensure_session()
             return self.launchers.options() if self.launchers else []
         return sorted(
             ({'value': f'pid:{pid}', 'label': f'{self.titled(root) or self.process_name(pid) or "App"} · {pid}'}
@@ -718,10 +924,54 @@ class Desktop:
         return {'dragged': True, 'dispatchMode': 'mouse'}
 
 
+class SessionState:
+    """Lazy session hydrator that invokes Atspi.init() at most once after a session exists."""
+
+    def __init__(self, load_atspi, open_x11, hydrate=hydrate_graphical_session_env, clock=now_ms):
+        self.load_atspi = load_atspi
+        self.open_x11 = open_x11
+        self.hydrate = hydrate
+        self.clock = clock
+        self.atspi_attempted = False
+        self.atspi_error = None
+        self.last_probe_ms = -10_000
+
+    def probe_atspi(self):
+        if self.atspi_attempted:
+            return None, self.atspi_error
+        if not has_graphical_display() and not os.environ.get('DBUS_SESSION_BUS_ADDRESS'):
+            return None, 'Start Mearl in the logged-in Linux desktop with its D-Bus and AT-SPI sessions available.'
+        self.atspi_attempted = True
+        try:
+            atspi = self.load_atspi()
+            if atspi.init() not in (0, 1):
+                raise RuntimeError('AT-SPI could not initialize')
+            atspi.set_timeout(1200, 4000)
+            self.atspi_error = None
+            return atspi, None
+        except (ImportError, ValueError):
+            self.atspi_error = 'Install the AT-SPI 2.0 introspection package to attach to Linux Apps.'
+            return None, self.atspi_error
+        except remote_errors:
+            self.atspi_error = 'Start Mearl in the logged-in Linux desktop with its D-Bus and AT-SPI sessions available.'
+            return None, self.atspi_error
+
+    def refresh(self, target):
+        now = self.clock()
+        if not has_graphical_display() and now - self.last_probe_ms >= 1000:
+            self.last_probe_ms = now
+            self.hydrate()
+        if target.ax is None and not self.atspi_attempted:
+            target.ax, target.atspi_error = self.probe_atspi()
+        if target.x11 is None and has_graphical_display():
+            target.x11 = self.open_x11()
+
+
 def main():
     global remote_errors
     desktop = None
     failure = None
+    hydrate_graphical_session_env()
     try:
         import gi
         from gi.repository import Gio, GLib
@@ -736,21 +986,16 @@ def main():
         except (ImportError, ValueError):
             desktop_entry = getattr(Gio, 'DesktopAppInfo', None)
         launchers = DesktopLaunchers(Gio, GLib, desktop_entry) if desktop_entry is not None else None
-        atspi = None
-        atspi_error = None
-        try:
+
+        def load_atspi():
             gi.require_version('Atspi', '2.0')
             from gi.repository import Atspi
-            if Atspi.init() not in (0, 1):
-                raise RuntimeError('AT-SPI could not initialize')
-            Atspi.set_timeout(1200, 4000)
-            atspi = Atspi
-        except (ImportError, ValueError):
-            atspi_error = 'Install the AT-SPI 2.0 introspection package to attach to Linux Apps.'
-        except remote_errors:
-            atspi_error = 'Start Mearl in the logged-in Linux desktop with its D-Bus and AT-SPI sessions available.'
+            return Atspi
+
+        session = SessionState(load_atspi, X11.open)
+        atspi, atspi_error = session.probe_atspi()
         desktop = Desktop(atspi, X11.open(), context=GLib.MainContext.default(), launchers=launchers,
-                          atspi_error=atspi_error)
+                          atspi_error=atspi_error, refresh_session=session.refresh)
     for line in sys.stdin:
         try:
             request = json.loads(line)

@@ -14,7 +14,7 @@ npx @mearl/setup provider install @mearl/provider-desktop
 
 - **macOS 14 or later.** Allow the Mearl host in System Settings under Privacy & Security → Accessibility. Screenshots and previews also require Screen Recording permission. Identify an app by its bundle ID, such as `com.apple.calculator`. If multiple processes share a bundle ID, choose the process in the app picker or attach by `pid:<number>`.
 - **Windows.** Run the host as the signed-in user on an interactive desktop. Identify an app by its executable name or a local absolute path. The helper uses the built-in Windows PowerShell and UI Automation. The available windows depend on the user's session and process privileges.
-- **Linux.** Start Mearl from the signed-in user's graphical session so it inherits the desktop's D-Bus and display environment. Launching requires system Python 3.9 or later and PyGObject. Native control requires AT-SPI. On Debian and Ubuntu, run `sudo apt install at-spi2-core python3-gi gir1.2-atspi-2.0`. On X11, install `python3-xlib` for additional actions. Launch with an installed `.desktop` ID, executable name, or absolute path. Use `pid:<number>` to attach to a running app.
+- **Linux.** Run Mearl as the signed-in desktop user. When started inside the graphical session, it inherits the display and D-Bus environment directly; when started from a non-graphical process for the same user (such as a background service or SSH), the helper automatically discovers the active graphical session's display, D-Bus, and proxy environment and avoids leaking ephemeral task-scoped `TMPDIR` values into launched desktop apps. Launching requires system Python 3.9 or later and PyGObject. Native control requires AT-SPI. On Debian and Ubuntu, run `sudo apt install at-spi2-core python3-gi gir1.2-atspi-2.0`. On X11, install `python3-xlib` for additional actions. Launch with an installed `.desktop` ID, executable name, or absolute path. Use `pid:<number>` to attach to a running app.
 
 Browser Manager lists installed macOS and Linux apps and running Windows or Linux apps. It also accepts a manually entered app identifier.
 
@@ -29,7 +29,7 @@ Use `browser_manage attach` to connect to a running app. Use `detach` to keep it
 
 ### Launch Chrome on a remote Linux desktop
 
-Use the Connector running in the signed-in user's graphical session to start Chrome through its installed desktop entry. Chrome uses the entry's configuration and user profile.
+Use the Connector running as the signed-in desktop user to start Chrome through its installed desktop entry. Chrome uses the entry's configuration and user profile.
 
 ```sh
 mearl browser_manage --connector '<connector>' --payload '{"operation":"launch","provider":"desktop","providerOptions":{"appId":"google-chrome.desktop","background":false}}'

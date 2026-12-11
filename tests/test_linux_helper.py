@@ -1,6 +1,7 @@
 import os
 import struct
 import sys
+import tempfile
 import unittest
 import zlib
 from pathlib import Path
@@ -8,7 +9,19 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'native'))
-from linux_helper import Desktop, Failure
+from linux_helper import (
+    Desktop,
+    DesktopLaunchers,
+    Failure,
+    SessionState,
+    discover_graphical_session_env,
+    hydrate_graphical_session_env,
+    is_ephemeral_tmp_subdir,
+    parse_systemd_environment,
+    read_desktop_process_environment,
+    read_systemd_user_environment,
+    sanitize_launch_env,
+)
 from linux_x11 import X11, png_image
 
 
@@ -306,3 +319,249 @@ class X11Tests(unittest.TestCase):
         with self.assertRaisesRegex(Failure, 'lost focus'):
             native.drag(target, (5, 5), (20, 20), 1)
         self.assertEqual(events, [6, 4, 5])
+
+
+class GraphicalSessionDiscoveryTests(unittest.TestCase):
+    def test_parse_systemd_environment_extracts_graphical_and_proxy_vars(self):
+        output = '\n'.join([
+            'DISPLAY=:1',
+            'XAUTHORITY=/tmp/xauth_demo',
+            'DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/1000/bus"',
+            "LANG=$'zh_CN.UTF-8'",
+            'http_proxy=http://127.0.0.1:3127',
+            'SECRET_TOKEN=must-be-ignored',
+            'TMPDIR=/tmp/custom',
+        ])
+        parsed = parse_systemd_environment(output)
+        self.assertEqual(parsed, {
+            'DISPLAY': ':1',
+            'XAUTHORITY': '/tmp/xauth_demo',
+            'DBUS_SESSION_BUS_ADDRESS': 'unix:path=/run/user/1000/bus',
+            'LANG': 'zh_CN.UTF-8',
+            'http_proxy': 'http://127.0.0.1:3127',
+        })
+
+    def test_read_systemd_user_environment_carries_forward_probed_runtime_and_handles_errors(self):
+        import socket as sockmod
+        with tempfile.TemporaryDirectory() as runtime_dir:
+            os.chmod(runtime_dir, 0o700)
+            bus_path = os.path.join(runtime_dir, 'bus')
+            srv = sockmod.socket(sockmod.AF_UNIX, sockmod.SOCK_STREAM)
+            srv.bind(bus_path)
+            try:
+                seen_env = {}
+
+                def ok_runner(_cmd, **kwargs):
+                    seen_env.update(kwargs['env'])
+                    return SimpleNamespace(returncode=0, stdout='DISPLAY=:1\nXAUTHORITY=/tmp/xauth_demo\n')
+
+                uid = os.getuid()
+                real_lstat = os.lstat
+                with patch('linux_helper.os.lstat', side_effect=lambda p: real_lstat(runtime_dir) if p == f'/run/user/{uid}' else real_lstat(bus_path) if p == f'/run/user/{uid}/bus' else real_lstat(p)):
+                    parsed = read_systemd_user_environment({}, runner=ok_runner, uid=uid)
+                self.assertEqual(seen_env['XDG_RUNTIME_DIR'], f'/run/user/{uid}')
+                self.assertEqual(seen_env['DBUS_SESSION_BUS_ADDRESS'], f'unix:path=/run/user/{uid}/bus')
+                self.assertEqual(parsed['DISPLAY'], ':1')
+                self.assertEqual(parsed['XDG_RUNTIME_DIR'], f'/run/user/{uid}')
+                self.assertEqual(parsed['DBUS_SESSION_BUS_ADDRESS'], f'unix:path=/run/user/{uid}/bus')
+
+                self.assertEqual(
+                    read_systemd_user_environment({}, runner=lambda *_a, **_k: SimpleNamespace(returncode=1, stdout=''), uid=uid),
+                    {},
+                )
+                self.assertEqual(
+                    read_systemd_user_environment({}, runner=lambda *_a, **_k: (_ for _ in ()).throw(OSError('no systemctl')), uid=uid),
+                    {},
+                )
+            finally:
+                srv.close()
+
+    def test_discovery_preserves_existing_display_and_falls_back_to_proc(self):
+        existing = {'DISPLAY': ':99'}
+        self.assertEqual(
+            discover_graphical_session_env(
+                existing,
+                systemd_reader=lambda _env: {'DISPLAY': ':1'},
+                proc_reader=lambda: {'DISPLAY': ':2'},
+            ),
+            {},
+        )
+
+        with tempfile.TemporaryDirectory() as proc_dir:
+            non_desktop = Path(proc_dir) / '1000'
+            non_desktop.mkdir()
+            (non_desktop / 'comm').write_text('bash\n', encoding='utf-8')
+            (non_desktop / 'environ').write_bytes(b'DISPLAY=:9\0')
+
+            no_display = Path(proc_dir) / '2000'
+            no_display.mkdir()
+            (no_display / 'comm').write_text('gnome-shell\n', encoding='utf-8')
+            (no_display / 'environ').write_bytes(b'LANG=C.UTF-8\0')
+
+            pid_dir = Path(proc_dir) / '4242'
+            pid_dir.mkdir()
+            (pid_dir / 'comm').write_text('gnome-shell\n', encoding='utf-8')
+            (pid_dir / 'environ').write_bytes(
+                b'DISPLAY=:1\0XAUTHORITY=/tmp/xauth_test\0DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus\0IGNORED=1\0',
+            )
+            self.assertEqual(read_desktop_process_environment(proc_dir, uid=os.getuid() + 1), {})
+            discovered = discover_graphical_session_env(
+                {},
+                systemd_reader=lambda _env: {},
+                proc_reader=lambda: read_desktop_process_environment(proc_dir, uid=os.getuid()),
+            )
+            self.assertEqual(discovered, {
+                'DISPLAY': ':1',
+                'XAUTHORITY': '/tmp/xauth_test',
+                'DBUS_SESSION_BUS_ADDRESS': 'unix:path=/run/user/1000/bus',
+            })
+
+        target = {'LANG': 'C.UTF-8'}
+        hydrate_graphical_session_env(target, discover=lambda _env: {'DISPLAY': ':1', 'LANG': 'zh_CN.UTF-8'})
+        self.assertEqual(target, {'LANG': 'C.UTF-8', 'DISPLAY': ':1'})
+
+    def test_sanitize_launch_env_strips_ephemeral_tmp_subdirs(self):
+        self.assertFalse(is_ephemeral_tmp_subdir(None))
+        self.assertFalse(is_ephemeral_tmp_subdir(''))
+        self.assertFalse(is_ephemeral_tmp_subdir('/tmp'))
+        self.assertFalse(is_ephemeral_tmp_subdir('/tmp2/task-dir'))
+        with tempfile.TemporaryDirectory(prefix='mearl-task-tmp-', dir='/tmp') as ephemeral:
+            self.assertTrue(is_ephemeral_tmp_subdir(ephemeral))
+            cleaned = sanitize_launch_env({
+                'DISPLAY': ':1',
+                'TMPDIR': ephemeral,
+                'TEMP': ephemeral,
+                'TMP': '/tmp',
+            })
+            self.assertEqual(cleaned['DISPLAY'], ':1')
+            self.assertNotIn('TMPDIR', cleaned)
+            self.assertNotIn('TEMP', cleaned)
+            self.assertEqual(cleaned['TMP'], '/tmp')
+
+    def test_executable_launch_hydrates_session_and_strips_ephemeral_tmpdir(self):
+        identities = {501: 'start-one'}
+        root = Node('desktop')
+        app = Node('application', 'Fixture', pid=501)
+        root.add(app)
+        ax = SimpleNamespace(get_desktop=lambda _: root, StateType=States(), CoordType=SimpleNamespace(SCREEN=0))
+        captured_env = {}
+
+        def fake_launch(argv, **kwargs):
+            captured_env.update(kwargs['env'])
+            return SimpleNamespace(pid=501, poll=lambda: None)
+
+        desktop = Desktop(
+            ax,
+            start=identities.get,
+            executable=lambda _: '/usr/bin/fixture',
+            name=lambda _: 'fixture',
+            launch=fake_launch,
+            refresh_session=lambda _target: os.environ.setdefault('DISPLAY', ':1'),
+        )
+        with tempfile.TemporaryDirectory(prefix='mearl-task-tmp-', dir='/tmp') as ephemeral:
+            with (patch.dict(os.environ, {'TMPDIR': ephemeral}, clear=True),
+                  patch('linux_helper.shutil.which', return_value='/usr/bin/fixture'),
+                  patch('linux_helper.os.path.isfile', return_value=True)):
+                root.children.clear()
+                result = desktop.perform('open', {'appId': 'fixture'})
+        self.assertEqual(result['pid'], 501)
+        self.assertEqual(captured_env.get('DISPLAY'), ':1')
+        self.assertNotIn('TMPDIR', captured_env)
+
+    def test_session_state_never_retries_failed_atspi_init_and_defers_until_session_exists(self):
+        init_calls = []
+
+        class FailingAtspi:
+            @staticmethod
+            def init():
+                init_calls.append('init')
+                return 2
+
+            @staticmethod
+            def set_timeout(*_args):
+                pass
+
+        clock = [1000]
+        hydrated = [False]
+
+        def hydrate():
+            if hydrated[0]:
+                os.environ['DISPLAY'] = ':1'
+
+        state = SessionState(lambda: FailingAtspi, lambda: None, hydrate=hydrate, clock=lambda: clock[0])
+        with patch.dict(os.environ, {}, clear=True):
+            # Without a graphical/D-Bus session, Atspi.init must not be invoked yet.
+            ax, err = state.probe_atspi()
+            self.assertIsNone(ax)
+            self.assertIn('AT-SPI', err)
+            self.assertEqual(init_calls, [])
+
+            # Once a graphical session appears, Atspi.init runs once and never retries after failure.
+            hydrated[0] = True
+            clock[0] = 5000
+            target = SimpleNamespace(ax=None, x11=None, atspi_error=err)
+            state.refresh(target)
+            self.assertIsNone(target.ax)
+            self.assertEqual(init_calls, ['init'])
+
+            clock[0] = 9000
+            state.refresh(target)
+            self.assertIsNone(target.ax)
+            self.assertEqual(init_calls, ['init'])
+
+    def test_desktop_launcher_populates_session_env_and_clears_ephemeral_tmpdir(self):
+        set_calls = []
+        unset_calls = []
+
+        class FakeContext:
+            def setenv(self, key, value):
+                set_calls.append((key, value))
+
+            def unsetenv(self, key):
+                unset_calls.append(key)
+
+        fake_gio = SimpleNamespace(AppLaunchContext=FakeContext)
+        fake_glib = SimpleNamespace(
+            SpawnFlags=SimpleNamespace(STDOUT_TO_DEV_NULL=1, STDERR_TO_DEV_NULL=2),
+            Error=RuntimeError,
+        )
+        fake_entry_type = SimpleNamespace(
+            get_boolean=lambda _entry, _key: False,
+            launch_uris_as_manager=lambda _entry, _uris, _ctx, _flags, *_rest: True,
+        )
+        launchers = DesktopLaunchers(fake_gio, fake_glib, fake_entry_type)
+        with tempfile.TemporaryDirectory(prefix='mearl-task-tmp-', dir='/tmp') as ephemeral:
+            with patch.dict(os.environ, {'DISPLAY': ':1', 'XAUTHORITY': '/tmp/xauth', 'TMPDIR': ephemeral}, clear=True):
+                launchers.launch(object(), True, lambda _pid: None)
+        self.assertIn(('DISPLAY', ':1'), set_calls)
+        self.assertIn(('XAUTHORITY', '/tmp/xauth'), set_calls)
+        self.assertIn('TMPDIR', unset_calls)
+        self.assertIn('XDG_ACTIVATION_TOKEN', unset_calls)
+
+    def test_desktop_refreshes_session_lazily_before_launching_entry(self):
+        entry = SimpleNamespace(get_display_name=lambda: 'Example Launcher')
+        identities = {501: 'start-one'}
+        root = Node('desktop')
+        app = Node('application', 'Example', pid=501)
+        root.add(app)
+        ax = SimpleNamespace(get_desktop=lambda _: root, StateType=States(), CoordType=SimpleNamespace(SCREEN=0))
+        refreshed = []
+
+        def refresh(target):
+            refreshed.append(True)
+            os.environ['DISPLAY'] = ':1'
+            target.ax = ax
+            target.atspi_error = None
+
+        desktop = Desktop(
+            None,
+            start=identities.get,
+            launchers=SimpleNamespace(entry=lambda _: entry, launch=lambda _e, _bg, started: started(501)),
+            atspi_error='unavailable before session',
+            refresh_session=refresh,
+        )
+        with patch.dict(os.environ, {}, clear=True):
+            result = desktop.perform('open', {'appId': 'example.desktop'})
+        self.assertEqual(refreshed, [True])
+        self.assertEqual(result['pid'], 501)
+        self.assertNotIn('accessibilityMessage', result)
