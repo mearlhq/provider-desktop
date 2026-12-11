@@ -14,7 +14,7 @@ npx @mearl/setup provider install @mearl/provider-desktop
 
 - **macOS 14 或更新版本**。允许运行 Provider 的宿主访问「隐私与安全性 → 辅助功能」。截图和预览还需要屏幕录制权限。可用 Bundle ID 选择 App，例如 `com.apple.calculator`。同一个 Bundle ID 有多个实例时，在 App 选择器里选对应的进程，或用 `pid:<数字>` 接入。
 - **Windows**。在当前登录用户的交互式桌面运行 Mearl。用 exe 名称或本地绝对路径接入 App。Windows helper 使用随系统提供的 Windows PowerShell 和 UI Automation。普通权限进程可操作同一用户、同一权限级别的 App。系统安全桌面和权限更高的窗口由 Windows 管理。
-- **Linux**。从当前登录用户的图形会话启动 Mearl，以继承会话的 D-Bus 和显示环境。启动需要系统 Python 3.9+ 和 PyGObject，原生控制需要 AT-SPI。在 Debian 或 Ubuntu 上可运行 `sudo apt install at-spi2-core python3-gi gir1.2-atspi-2.0`。X11 下可额外安装 `python3-xlib`。用已安装的 `.desktop` ID、可执行文件名或绝对路径启动 App，用 `pid:<数字>` 接入运行中的 App。
+- **Linux**。以当前登录的桌面用户运行 Mearl；在图形会话内运行时直接继承显示与 D-Bus 环境，从同一用户的后台服务或 SSH 等非图形进程运行时，helper 会自动探测当前活跃图形会话的显示、D-Bus 与代理环境，并避免把任务级临时 `TMPDIR` 传给已启动的桌面 App。启动需要系统 Python 3.9+ 和 PyGObject，原生控制需要 AT-SPI。在 Debian 或 Ubuntu 上可运行 `sudo apt install at-spi2-core python3-gi gir1.2-atspi-2.0`。X11 下可额外安装 `python3-xlib`。用已安装的 `.desktop` ID、可执行文件名或绝对路径启动 App，用 `pid:<数字>` 接入运行中的 App。
 
 浏览器管理器可选择已安装的 macOS 和 Linux App，以及正在运行的 Windows 或 Linux App，也可手动填写。CLI 示例使用 macOS App 的 Bundle ID。
 
@@ -29,7 +29,7 @@ mearl page_click --browser '<browserId>' --payload '{"tabId":1,"selector":"<快�
 
 ### 远程启动 Linux 桌面上的 Chrome
 
-通过运行在登录用户图形会话中的 Connector，启动 Chrome 的已安装桌面项。Chrome 沿用该启动项的配置和用户 profile。
+通过以当前登录桌面用户运行的 Connector，启动 Chrome 的已安装桌面项。Chrome 沿用该启动项的配置和用户 profile。
 
 ```sh
 mearl browser_manage --connector '<connector>' --payload '{"operation":"launch","provider":"desktop","providerOptions":{"appId":"google-chrome.desktop","background":false}}'
