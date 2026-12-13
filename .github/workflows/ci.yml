@@ -23,21 +23,8 @@ jobs:
           cache: pnpm
       - run: pnpm install --frozen-lockfile --ignore-scripts
       - run: pnpm build
-      - name: Verify the Windows helper can handle a request without opening an app
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          @'
-          import assert from 'node:assert/strict';
-          import { DesktopHelper } from './dist/helper.js';
-          const helper = new DesktopHelper(() => {});
-          try {
-            assert.deepEqual(await helper.request('alive', { apps: [] }), []);
-          } finally {
-            helper.stop();
-          }
-          '@ | node --input-type=module
-          if ($LASTEXITCODE -ne 0) { throw 'Windows helper probe failed' }
+      - name: Verify the Windows helper background control against Notepad
+        run: node tests/verify-windows.mjs
   linux-desktop:
     runs-on: ubuntu-24.04
     timeout-minutes: 10

@@ -20,9 +20,53 @@ public static class MearlWin32 {
         [FieldOffset(0)] public HardwareInput hi;
     }
     [StructLayout(LayoutKind.Sequential)] public struct Input { public uint type; public InputUnion u; }
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    public struct StartupInfo {
+        public int cb;
+        public string lpReserved;
+        public string lpDesktop;
+        public string lpTitle;
+        public int dwX, dwY, dwXSize, dwYSize, dwXCountChars, dwYCountChars, dwFillAttribute, dwFlags;
+        public short wShowWindow;
+        public short cbReserved2;
+        public IntPtr lpReserved2;
+        public IntPtr hStdInput;
+        public IntPtr hStdOutput;
+        public IntPtr hStdError;
+    }
+    [StructLayout(LayoutKind.Sequential)]
+    public struct ProcessInformation {
+        public IntPtr hProcess;
+        public IntPtr hThread;
+        public int dwProcessId;
+        public int dwThreadId;
+    }
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern bool CreateProcess(
+        string lpApplicationName,
+        System.Text.StringBuilder lpCommandLine,
+        IntPtr lpProcessAttributes,
+        IntPtr lpThreadAttributes,
+        bool bInheritHandles,
+        uint dwCreationFlags,
+        IntPtr lpEnvironment,
+        string lpCurrentDirectory,
+        ref StartupInfo lpStartupInfo,
+        out ProcessInformation lpProcessInformation);
+    [DllImport("kernel32.dll", SetLastError = true)] private static extern bool CloseHandle(IntPtr hObject);
     [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
     [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hwnd);
+    [DllImport("user32.dll")] public static extern bool IsWindow(IntPtr hwnd);
+    [DllImport("user32.dll")] public static extern bool IsWindowEnabled(IntPtr hwnd);
+    [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr hwnd);
+    [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hwnd, int nCmdShow);
+    [DllImport("user32.dll", EntryPoint = "GetWindowLongW")] private static extern int GetWindowLong(IntPtr hwnd, int nIndex);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int GetClassName(IntPtr hwnd, System.Text.StringBuilder lpClassName, int nMaxCount);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern IntPtr SendMessageTimeout(IntPtr hwnd, uint msg, UIntPtr wParam, IntPtr lParam, uint fuFlags, uint uTimeout, out UIntPtr lpdwResult);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern IntPtr SendMessageTimeout(IntPtr hwnd, uint msg, UIntPtr wParam, string lParam, uint fuFlags, uint uTimeout, out UIntPtr lpdwResult);
     [DllImport("user32.dll")] public static extern IntPtr GetAncestor(IntPtr hwnd, uint flags);
     [DllImport("user32.dll")] public static extern IntPtr WindowFromPoint(Point point);
     [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hwnd, out Rect rect);
@@ -33,6 +77,49 @@ public static class MearlWin32 {
     [DllImport("user32.dll")] private static extern void keybd_event(byte key, byte scan, uint flags, UIntPtr extra);
     [DllImport("user32.dll", SetLastError = true)] private static extern uint SendInput(uint nInputs, Input[] pInputs, int cbSize);
     [DllImport("user32.dll")] private static extern short GetAsyncKeyState(int key);
+    public static int StartProcessNoActivate(string path, string workingDirectory) {
+        var si = new StartupInfo();
+        si.cb = Marshal.SizeOf(typeof(StartupInfo));
+        si.dwFlags = 1;
+        si.wShowWindow = 4;
+        ProcessInformation pi;
+        var cmd = new System.Text.StringBuilder("\"" + path + "\"");
+        if (!CreateProcess(path, cmd, IntPtr.Zero, IntPtr.Zero, false, 0, IntPtr.Zero, workingDirectory, ref si, out pi)) {
+            int error = Marshal.GetLastWin32Error();
+            if (error == 740) throw new InvalidOperationException("This Windows App requires elevated privileges and cannot be launched from a standard process.");
+            throw new InvalidOperationException("Windows could not start the App (Win32 error " + error + ").");
+        }
+        if (pi.hThread != IntPtr.Zero) CloseHandle(pi.hThread);
+        if (pi.hProcess != IntPtr.Zero) CloseHandle(pi.hProcess);
+        return pi.dwProcessId;
+    }
+    public static string GetWindowClassName(IntPtr hwnd) {
+        if (hwnd == IntPtr.Zero) return "";
+        var sb = new System.Text.StringBuilder(256);
+        int len = GetClassName(hwnd, sb, sb.Capacity);
+        return len > 0 ? sb.ToString(0, len) : "";
+    }
+    public static bool TrySetEditText(IntPtr hwnd, string text, bool clearFirst) {
+        if (hwnd == IntPtr.Zero || !IsWindow(hwnd) || !IsWindowEnabled(hwnd)) return false;
+        if ((GetWindowLong(hwnd, -16) & 0x0800) != 0) return false;
+        string cls = GetWindowClassName(hwnd).ToLowerInvariant();
+        if (cls != "edit" && cls != "richedit" && cls != "richedit20a" && cls != "richedit20w" &&
+            cls != "richedit50w" && cls != "richeditd2dpt") return false;
+        if (!clearFirst && text.Length == 0) return true;
+        string normalized = text.Replace("\r\n", "\n").Replace("\r", "\n").Replace("\n", "\r\n");
+        UIntPtr result;
+        if (clearFirst) {
+            if (SendMessageTimeout(hwnd, 0x00B1, UIntPtr.Zero, (IntPtr)(-1), 2, 2000, out result) == IntPtr.Zero) return false;
+        } else {
+            if (SendMessageTimeout(hwnd, 0x000E, UIntPtr.Zero, IntPtr.Zero, 2, 2000, out result) == IntPtr.Zero) return false;
+            ulong rawLen = result.ToUInt64();
+            if (rawLen > (ulong)int.MaxValue) return false;
+            int length = (int)rawLen;
+            if (SendMessageTimeout(hwnd, 0x00B1, (UIntPtr)(uint)length, (IntPtr)length, 2, 2000, out result) == IntPtr.Zero) return false;
+        }
+        if (SendMessageTimeout(hwnd, 0x00C2, (UIntPtr)1, normalized, 2, 2000, out result) == IntPtr.Zero) return false;
+        return true;
+    }
     public static bool ContainsPoint(IntPtr window, int x, int y) {
         var hit = WindowFromPoint(new Point { X = x, Y = y });
         return hit == window || GetAncestor(hit, 2) == window;
@@ -147,7 +234,10 @@ function Open-App($params) {
     $owned = $false
     if ($running.Count) {
         $process = $running[0]
-        if ($params.background -eq $false) { [void][MearlWin32]::SetForegroundWindow($process.MainWindowHandle) }
+        if ($params.background -eq $false) {
+            if ([MearlWin32]::IsIconic($process.MainWindowHandle)) { [void][MearlWin32]::ShowWindow($process.MainWindowHandle, 9) }
+            [void][MearlWin32]::SetForegroundWindow($process.MainWindowHandle)
+        }
     }
     else {
         if ($params.operation -eq 'attach') { Fail 'No running Windows App with a window matches this appId.' }
@@ -158,8 +248,18 @@ function Open-App($params) {
         if (!$path -or ![IO.File]::Exists($path) -or [IO.Path]::GetExtension($path) -ne '.exe') {
             Fail 'No executable matched. Supply the absolute path to the installed .exe.'
         }
-        $style = if ($params.background -ne $false) { 'Minimized' } else { 'Normal' }
-        $process = Start-Process -FilePath $path -WorkingDirectory ([IO.Path]::GetDirectoryName($path)) -WindowStyle $style -PassThru
+        if ($params.background -ne $false) {
+            try {
+                $newPid = [MearlWin32]::StartProcessNoActivate($path, ([IO.Path]::GetDirectoryName($path)))
+            } catch {
+                $msg = if ($_.Exception.InnerException) { $_.Exception.InnerException.Message } else { $_.Exception.Message }
+                Fail $msg
+            }
+            $process = Get-Process -Id $newPid -ErrorAction SilentlyContinue
+            if (!$process) { Fail 'The Windows App exited immediately after launch.' }
+        } else {
+            $process = Start-Process -FilePath $path -WorkingDirectory ([IO.Path]::GetDirectoryName($path)) -WindowStyle 'Normal' -PassThru
+        }
         $owned = $true
     }
     $started = $process.StartTime.ToUniversalTime().Ticks.ToString()
@@ -231,6 +331,11 @@ function Get-ControlText($element) {
     return $null
 }
 
+function Normalize-LineEndings([string]$value) {
+    if ($null -eq $value) { return '' }
+    return $value.Replace("`r`n", "`n").Replace("`r", "`n")
+}
+
 function Set-ControlText($element, $params, $window) {
     if (!$element.Current.IsEnabled) { Fail 'The Windows control is disabled.' }
     $text = [string]$params.text
@@ -251,45 +356,84 @@ function Set-ControlText($element, $params, $window) {
         } catch {}
     }
     if ($element.Current.IsPassword -and !$params.clearFirst) { Fail 'Use clearFirst to replace a password field.' }
-    if ([MearlWin32]::GetForegroundWindow() -ne $window.hwnd) {
+    $controlHwnd = [IntPtr]$element.Current.NativeWindowHandle
+    if ($textPattern -and !$element.Current.IsPassword -and $controlHwnd -ne [IntPtr]::Zero -and $controlHwnd -ne $window.hwnd -and (Owns-Handle $controlHwnd $window)) {
+        $beforeNorm = Normalize-LineEndings (Get-ControlText $element)
+        $textNorm = Normalize-LineEndings $text
+        $canVerify = ($params.clearFirst -and $textNorm.Length -le 900) -or (!$params.clearFirst -and ($beforeNorm.Length + $textNorm.Length -le 900))
+        if ($canVerify -and [MearlWin32]::TrySetEditText($controlHwnd, $text, [bool]$params.clearFirst)) {
+            $changed = $false
+            $noOp = (!$params.clearFirst -and $textNorm.Length -eq 0) -or ($params.clearFirst -and $textNorm.Length -eq 0 -and $beforeNorm.Length -eq 0)
+            if ($noOp) {
+                $changed = $true
+            } else {
+                for ($i = 0; $i -lt 10; $i++) {
+                    $afterNorm = Normalize-LineEndings (Get-ControlText $element)
+                    if ($afterNorm -cne $beforeNorm -or ($params.clearFirst -and ($afterNorm -ceq $textNorm -or $afterNorm -ceq ($textNorm + "`n")))) {
+                        $changed = $true
+                        break
+                    }
+                    Start-Sleep -Milliseconds 15
+                }
+            }
+            if ($changed) {
+                return @{ typed = $true; textLength = $text.Length; dispatchMode = 'win32' }
+            }
+        }
+    }
+    if ([MearlWin32]::IsIconic($window.hwnd)) {
+        Fail 'The Windows window is minimized. Restore it before typing into this control.'
+    }
+    $previousForeground = [MearlWin32]::GetForegroundWindow()
+    $stoleFocus = $false
+    if ($previousForeground -ne $window.hwnd) {
         [void][MearlWin32]::SetForegroundWindow($window.hwnd)
         for ($i = 0; $i -lt 10 -and [MearlWin32]::GetForegroundWindow() -ne $window.hwnd; $i++) { Start-Sleep -Milliseconds 15 }
+        if ([MearlWin32]::GetForegroundWindow() -eq $window.hwnd) { $stoleFocus = $true }
     }
     if ([MearlWin32]::GetForegroundWindow() -ne $window.hwnd) {
         Fail 'Typing into this Windows control requires the target window in the foreground.'
     }
-    try { $element.SetFocus() } catch {}
-    Start-Sleep -Milliseconds 30
-    if ($params.clearFirst) {
-        if (![MearlWin32]::Press($window.hwnd, 65, [byte[]]@(17))) {
-            Fail 'Typing into this Windows control requires the target window in the foreground and no physical modifier keys held.'
-        }
-        Start-Sleep -Milliseconds 20
-        if (![MearlWin32]::Press($window.hwnd, 8, [byte[]]@())) {
-            Fail 'Typing into this Windows control requires the target window in the foreground and no physical modifier keys held.'
-        }
-        Start-Sleep -Milliseconds 20
-    } elseif ($text.Length -gt 0) {
-        [void][MearlWin32]::Press($window.hwnd, 35, [byte[]]@(17))
-        Start-Sleep -Milliseconds 20
-    }
-    if ($text.Length -gt 0 -and ![MearlWin32]::TypeText($window.hwnd, $text)) {
-        Fail 'Typing into this Windows control requires the target window in the foreground and no physical modifier keys held.'
-    }
-    if ($text.Length -gt 0 -and !$element.Current.IsPassword) {
-        $prevLen = -1
-        $stable = 0
-        for ($i = 0; $i -lt 30; $i++) {
-            Start-Sleep -Milliseconds 35
-            $cur = Get-ControlText $element
-            $curLen = if ($cur) { $cur.Length } else { 0 }
-            if ($curLen -eq $prevLen -and $curLen -gt 0) {
-                $stable++
-                if ($stable -ge 2) { break }
-            } else {
-                $prevLen = $curLen
-                $stable = 0
+    try {
+        try { $element.SetFocus() } catch {}
+        Start-Sleep -Milliseconds 30
+        if ($params.clearFirst) {
+            if (![MearlWin32]::Press($window.hwnd, 65, [byte[]]@(17))) {
+                Fail 'Typing into this Windows control requires the target window in the foreground and no physical modifier keys held.'
             }
+            Start-Sleep -Milliseconds 20
+            if (![MearlWin32]::Press($window.hwnd, 8, [byte[]]@())) {
+                Fail 'Typing into this Windows control requires the target window in the foreground and no physical modifier keys held.'
+            }
+            Start-Sleep -Milliseconds 20
+        } elseif ($text.Length -gt 0) {
+            [void][MearlWin32]::Press($window.hwnd, 35, [byte[]]@(17))
+            Start-Sleep -Milliseconds 20
+        }
+        if ($text.Length -gt 0 -and ![MearlWin32]::TypeText($window.hwnd, $text)) {
+            Fail 'Typing into this Windows control requires the target window in the foreground and no physical modifier keys held.'
+        }
+        if ($text.Length -gt 0 -and !$element.Current.IsPassword) {
+            $prevLen = -1
+            $stable = 0
+            for ($i = 0; $i -lt 30; $i++) {
+                Start-Sleep -Milliseconds 35
+                $cur = Get-ControlText $element
+                $curLen = if ($cur) { $cur.Length } else { 0 }
+                if ($curLen -eq $prevLen -and $curLen -gt 0) {
+                    $stable++
+                    if ($stable -ge 2) { break }
+                } else {
+                    $prevLen = $curLen
+                    $stable = 0
+                }
+            }
+        }
+    } finally {
+        if ($stoleFocus -and $previousForeground -ne [IntPtr]::Zero -and
+            [MearlWin32]::IsWindow($previousForeground) -and
+            [MearlWin32]::GetForegroundWindow() -eq $window.hwnd) {
+            [void][MearlWin32]::SetForegroundWindow($previousForeground)
         }
     }
     return @{ typed = $true; textLength = $text.Length; dispatchMode = 'keyboard' }
@@ -396,6 +540,9 @@ function Get-PointAction($point, $window) {
 }
 
 function Get-Bounds($window) {
+    if ([MearlWin32]::IsIconic($window.hwnd)) {
+        Fail 'The Windows window is minimized. Restore it before capturing or using coordinates.'
+    }
     $rect = [MearlWin32+Rect]::new()
     if (![MearlWin32]::GetWindowRect($window.hwnd, [ref]$rect) -or $rect.Right -le $rect.Left -or $rect.Bottom -le $rect.Top) {
         Fail 'This Windows window has no capture bounds.'
@@ -432,7 +579,9 @@ function Read-Screenshot($window) {
         try {
             $dc = $graphics.GetHdc()
             try {
-                if (![MearlWin32]::PrintWindow($window.hwnd, $dc, 2)) { Fail 'The Windows App declined window capture.' }
+                if (![MearlWin32]::PrintWindow($window.hwnd, $dc, 2) -and ![MearlWin32]::PrintWindow($window.hwnd, $dc, 0)) {
+                    Fail 'The Windows App declined window capture.'
+                }
             } finally { $graphics.ReleaseHdc($dc) }
         } finally { $graphics.Dispose() }
         $bitmap.Save($stream, [Drawing.Imaging.ImageFormat]::Png)
@@ -467,15 +616,32 @@ function Scroll-Window($params, $window) {
     }
     if (!$pattern -or !$pattern.Current.VerticallyScrollable) { Fail 'No vertical UI Automation scrolling is available for this target.' }
     $current = $pattern.Current.VerticalScrollPercent
-    $step = [Math]::Min(100, 15 * [double]$params.distance / 400)
-    $next = switch ($params.direction) {
-        'top' { 0 }
-        'bottom' { 100 }
-        'up' { [Math]::Max(0, $current - $step) }
-        'down' { [Math]::Min(100, $current + $step) }
+    if ($current -ge 0) {
+        $step = [Math]::Min(100, 15 * [double]$params.distance / 400)
+        $next = switch ($params.direction) {
+            'top' { 0 }
+            'bottom' { 100 }
+            'up' { [Math]::Max(0, $current - $step) }
+            'down' { [Math]::Min(100, $current + $step) }
+        }
+        if ($next -eq $current) { return @{ scrolled = $false; direction = $params.direction } }
+        try {
+            $pattern.SetScrollPercent([System.Windows.Automation.ScrollPattern]::NoScroll, $next)
+            return @{ scrolled = $true; direction = $params.direction }
+        } catch {}
     }
-    if ($next -ne $current) { $pattern.SetScrollPercent([System.Windows.Automation.ScrollPattern]::NoScroll, $next) }
-    return @{ scrolled = ($next -ne $current); direction = $params.direction }
+    if ($params.direction -notin @('up', 'down')) {
+        Fail 'This Windows scroll area does not support percentage-based top or bottom scrolling.'
+    }
+    $amount = if ($params.direction -eq 'up') {
+        if ([double]$params.distance -ge 400) { [System.Windows.Automation.ScrollAmount]::LargeDecrement }
+        else { [System.Windows.Automation.ScrollAmount]::SmallDecrement }
+    } else {
+        if ([double]$params.distance -ge 400) { [System.Windows.Automation.ScrollAmount]::LargeIncrement }
+        else { [System.Windows.Automation.ScrollAmount]::SmallIncrement }
+    }
+    $pattern.Scroll([System.Windows.Automation.ScrollAmount]::NoAmount, $amount)
+    return @{ scrolled = $true; direction = $params.direction }
 }
 
 function Test-Control($params, $window) {
@@ -531,6 +697,9 @@ function Press-Key($params, $window) {
         $modifier = $options[[string]$name]
         if (!$modifier) { Fail 'Unsupported Windows keyboard modifier.' }
         if (!$modifiers.Contains([byte]$modifier)) { $modifiers.Add([byte]$modifier) }
+    }
+    if ([MearlWin32]::IsIconic($window.hwnd)) {
+        Fail 'The Windows window is minimized. Restore it before sending keyboard input.'
     }
     if (![MearlWin32]::Press($window.hwnd, [byte]$code, $modifiers.ToArray())) {
         Fail 'Keyboard input requires the Windows target window in the foreground and no physical modifier keys held.'
