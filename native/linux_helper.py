@@ -505,9 +505,15 @@ class Desktop:
 
     def public_app(self, app):
         physical = bool(self.x11 and self.x11.input_available)
+        clipboard = bool(physical and shutil.which('xclip'))
+        unavailable = []
+        if not physical:
+            unavailable.extend(['page_press', 'page_drag', 'page_upload'])
+        elif not clipboard:
+            unavailable.append('page_upload')
         result = {'appId': app.id, 'title': app.title, 'pid': app.pid, 'started': app.started, 'owned': app.owned,
                   'screenshot': bool(self.x11 and self.x11.capture_available),
-                  'unavailable': [] if physical else ['page_press', 'page_drag']}
+                  'unavailable': unavailable}
         if app.root is None:
             hint = self.atspi_error or 'For native control, check the desktop App picker.'
             result['accessibilityMessage'] = (
@@ -874,7 +880,7 @@ class Desktop:
             return self.matches(window, params)
         if cmd == 'closeWindow':
             return self.close_window(app, window)
-        if cmd in ('screenshot', 'clickPoint', 'pressKey', 'drag'):
+        if cmd in ('screenshot', 'clickPoint', 'pressKey', 'drag', 'upload'):
             if not self.x11:
                 raise Failure('Linux physical input and window screenshots require an X11 session and python3-xlib.')
             return self.x11_action(cmd, app, window, params)
@@ -892,6 +898,43 @@ class Desktop:
             self.x11.press(target, params['key'], params.get('modifiers', []))
             window.capture = None
             return {'pressed': True, 'dispatchMode': 'keyboard'}
+        if cmd == 'upload':
+            node = self.reference(window, params.get('ref'))
+            if not self.available(self.states(node)):
+                raise Failure('The Linux control is disabled.')
+            paths = params.get('filePaths')
+            if not isinstance(paths, list) or not paths:
+                raise Failure('Supply at least one existing local file path for page_upload.')
+            uris = []
+            for raw in paths:
+                if not isinstance(raw, str) or not os.path.isabs(raw) or not os.path.isfile(raw):
+                    raise Failure(f'Desktop upload file does not exist or is not a regular file: {raw}')
+                uris.append(Path(raw).resolve().as_uri())
+            xclip = shutil.which('xclip')
+            if not xclip:
+                raise Failure('Linux file upload requires xclip on an X11 session.')
+            component = safe(node.get_component_iface)
+            if component is not None:
+                safe(component.grab_focus)
+            self.x11.activate(app.pid, self.titled(window.node), self.bounds(window.node))
+            if hasattr(self.x11, 'active'):
+                until = min(now_ms() + 300, self.deadline or float('inf'))
+                while not self.x11.active(target) and now_ms() < until:
+                    time.sleep(0.03)
+            self.check_deadline()
+            uri_list = ('\r\n'.join(uris) + '\r\n').encode('utf-8')
+            try:
+                subprocess.run(
+                    [xclip, '-selection', 'clipboard', '-t', 'text/uri-list', '-i'],
+                    input=uri_list, check=True, timeout=3,
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                )
+            except (OSError, subprocess.SubprocessError) as error:
+                raise Failure(f'Linux could not stage the selected files on the clipboard: {error}') from error
+            self.check_deadline()
+            self.x11.press(target, 'v', ['ctrl'])
+            window.capture = None
+            return {'uploaded': True, 'fileCount': len(paths), 'dispatchMode': 'clipboard'}
 
         def position(point):
             if isinstance(point, str):

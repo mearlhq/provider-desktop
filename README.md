@@ -14,7 +14,7 @@ npx @mearl/setup provider install @mearl/provider-desktop
 
 - **macOS 14 或更新版本**。允许运行 Provider 的宿主访问「隐私与安全性 → 辅助功能」。截图和预览还需要屏幕录制权限。可用 Bundle ID 选择 App，例如 `com.apple.calculator`。同一个 Bundle ID 有多个实例时，在 App 选择器里选对应的进程，或用 `pid:<数字>` 接入。
 - **Windows**。在当前登录用户的交互式桌面运行 Mearl。用 exe 名称或本地绝对路径接入 App。Windows helper 使用随系统提供的 Windows PowerShell 和 UI Automation。普通权限进程可操作同一用户、同一权限级别的 App。系统安全桌面和权限更高的窗口由 Windows 管理。
-- **Linux**。以当前登录的桌面用户运行 Mearl；在图形会话内运行时直接继承显示与 D-Bus 环境，从同一用户的后台服务或 SSH 等非图形进程运行时，helper 会自动探测当前活跃图形会话的显示、D-Bus 与代理环境，并避免把任务级临时 `TMPDIR` 传给已启动的桌面 App。启动需要系统 Python 3.9+ 和 PyGObject，原生控制需要 AT-SPI。在 Debian 或 Ubuntu 上可运行 `sudo apt install at-spi2-core python3-gi gir1.2-atspi-2.0`。X11 下可额外安装 `python3-xlib`。用已安装的 `.desktop` ID、可执行文件名或绝对路径启动 App，用 `pid:<数字>` 接入运行中的 App。
+- **Linux**。以当前登录的桌面用户运行 Mearl；在图形会话内运行时直接继承显示与 D-Bus 环境，从同一用户的后台服务或 SSH 等非图形进程运行时，helper 会自动探测当前活跃图形会话的显示、D-Bus 与代理环境，并避免把任务级临时 `TMPDIR` 传给已启动的桌面 App。启动需要系统 Python 3.9+ 和 PyGObject，原生控制需要 AT-SPI。在 Debian 或 Ubuntu 上可运行 `sudo apt install at-spi2-core python3-gi gir1.2-atspi-2.0`。X11 下可额外安装 `python3-xlib`（文件粘贴上传另需 `xclip`）。用已安装的 `.desktop` ID、可执行文件名或绝对路径启动 App，用 `pid:<数字>` 接入运行中的 App。
 
 浏览器管理器可选择已安装的 macOS 和 Linux App，以及正在运行的 Windows 或 Linux App，也可手动填写。CLI 示例使用 macOS App 的 Bundle ID。
 
@@ -46,12 +46,14 @@ mearl browser_list --connector '<connector>'
 - `page_click` 通过 `@eN` 调用控件支持的动作。使用截图坐标时，`auto` 模式优先尝试结构化操作。物理点击要求目标窗口在前台，且点击位置无遮挡。
 - `page_type` 写入可编辑控件。`page_scroll` 使用控件暴露的垂直滚动条。多处可滚动时，用 `@eN` 指定控件或滚动容器。
 - `page_wait` 可等待文本、快照引用的状态或指定时长。`page_press` 支持常用键，可用 macOS 的确认或取消无障碍动作处理部分窗口。物理按键和拖动要求目标窗口在前台。坐标拖动也需要当前窗口的截图。
+- `page_upload` 支持向 `@eN` 对应的目标控件粘贴本地文件（通过 `files` 或 `filePaths` 传入 1–32 个本地文件）。操作会将目标窗口带到前台并聚焦该控件，通过系统剪贴板写入文件并触发粘贴（macOS 为 `Cmd+V`，并在单张图片时同时写入文件 URL 与 PNG/TIFF 图像数据，粘贴后若剪贴板未变化则自动恢复原内容；Windows 通过 `CF_HDROP` 剪贴板格式并发送 `Ctrl+V`；Linux 仅在 X11 且安装 `python3-xlib`、`XTEST` 和 `xclip` 时可用，通过 `text/uri-list` 并发送 `Ctrl+V`，Wayland 下不可用）。实际接收附件或粘贴图片的效果取决于目标 App 本身对剪贴板粘贴的支持。
+- 桌面 App 遵循 Mearl 标准控制会话模型，支持通过 `session_manage` 执行 `new`、`handoff`、`resume` 和 `end`。进入 `handoff` 后，该会话内的 Agent 动作会被暂停，由用户直接在原生窗口内核对或确认敏感操作，恢复后再由 Agent 继续执行。macOS 上也可随时通过 Mearl 菜单栏暂停或恢复本地操作（含 `page_upload`）。
 - macOS 默认后台启动并优先使用无障碍动作。需要物理点击、按键或拖动时，Provider 会尝试将对应的 `tabId` 窗口带到前台，检查焦点后再发送输入。截图坐标还需要匹配当前窗口位置。Mearl 菜单栏可以暂停或恢复操作，暂停期间仍可读取快照和查看预览。选择「显示窗口预览」才会采集最近操作的窗口，关闭小窗即停止采集。
 - Windows 默认请求以非激活方式在后台启动正常尺寸窗口，具体表现取决于 App；需要操作可见前台窗口时可用 `background: false` 启动，或将最小化窗口还原后再截图或使用坐标。`page_type` 优先通过 UI Automation 或原生编辑控件消息在后台写入；必须回退到键盘输入时会临时切到目标窗口并在完成后尽量恢复原前台窗口。Windows 截图由 App 响应系统窗口捕获请求，部分硬件渲染应用可能返回空白。
 - Linux 在 X11 和 Wayland 下都可通过 AT-SPI 枚举窗口、读取结构、点击控件、输入和滚动。快照只包含窗口框架时会返回 `warnings`，可通过浏览器扩展或 CDP 读取网页内容。后台操作和关闭窗口取决于 App 暴露的动作。默认启动不请求前台激活，窗口是否抢焦点由桌面环境和 App 决定。
-- X11 的窗口截图和物理键鼠输入都需要兼容 EWMH 的窗口管理器，并需要把 AT-SPI 窗口匹配到唯一的 X11 窗口。截图需要 Composite 扩展，物理输入需要 XTEST，且要求目标窗口已在前台。Wayland 下可继续使用 `@eN` 操作，截图和物理键鼠动作会返回不支持的提示。
+- X11 的窗口截图和物理键鼠输入都需要兼容 EWMH 的窗口管理器，并需要把 AT-SPI 窗口匹配到唯一的 X11 窗口。截图需要 Composite 扩展，物理输入需要 XTEST，且要求目标窗口已在前台；`page_upload` 另需 `xclip`。Wayland 下可继续使用 `@eN` 操作，截图、文件粘贴上传和物理键鼠动作会返回不支持的提示。
 
-自绘控件的结构化覆盖取决于 App 提供的无障碍信息。Windows Server 2022 上已完成启动、非激活后台启动、接入、快照、结构化与物理点击、原生编辑控件后台写入、键盘输入、快捷键、后台与前台截图、拖拽、后台滚动、最小化拦截与还原、模态确认弹窗及窗口关闭的验证（键盘回退时的焦点恢复及 Windows 11 桌面 App 表现仍待额外真机验证）；Intel Mac 和 macOS 新用户首次授权仍待实际设备验证。
+自绘控件的结构化覆盖取决于 App 提供的无障碍信息。Windows Server 2022 上已完成启动、非激活后台启动、接入、快照、结构化与物理点击、原生编辑控件后台写入、键盘输入、快捷键、后台与前台截图、拖拽、后台滚动、最小化拦截与还原、模态确认弹窗及窗口关闭的验证（键盘回退时的焦点恢复、Windows 11 桌面 App 表现及 `page_upload` 真机粘贴表现仍待额外真机验证）；Intel Mac、macOS 新用户首次授权以及各平台 `page_upload` 的真实桌面 App 粘贴链路仍待完整真机验证。
 
 ### macOS 后台按键
 

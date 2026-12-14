@@ -54,6 +54,14 @@ public static class MearlWin32 {
         ref StartupInfo lpStartupInfo,
         out ProcessInformation lpProcessInformation);
     [DllImport("kernel32.dll", SetLastError = true)] private static extern bool CloseHandle(IntPtr hObject);
+    [DllImport("kernel32.dll", SetLastError = true)] private static extern IntPtr GlobalAlloc(uint uFlags, UIntPtr dwBytes);
+    [DllImport("kernel32.dll", SetLastError = true)] private static extern IntPtr GlobalLock(IntPtr hMem);
+    [DllImport("kernel32.dll", SetLastError = true)] private static extern bool GlobalUnlock(IntPtr hMem);
+    [DllImport("kernel32.dll", SetLastError = true)] private static extern IntPtr GlobalFree(IntPtr hMem);
+    [DllImport("user32.dll", SetLastError = true)] private static extern bool OpenClipboard(IntPtr hWndNewOwner);
+    [DllImport("user32.dll", SetLastError = true)] private static extern bool EmptyClipboard();
+    [DllImport("user32.dll", SetLastError = true)] private static extern IntPtr SetClipboardData(uint uFormat, IntPtr hMem);
+    [DllImport("user32.dll", SetLastError = true)] private static extern bool CloseClipboard();
     [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
     [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hwnd);
@@ -190,6 +198,55 @@ public static class MearlWin32 {
             }
         }
         return true;
+    }
+    public static bool SetClipboardFiles(string[] paths) {
+        if (paths == null || paths.Length == 0) return false;
+        var builder = new System.Text.StringBuilder();
+        foreach (string path in paths) {
+            builder.Append(path);
+            builder.Append('\0');
+        }
+        builder.Append('\0');
+        byte[] pathBytes = System.Text.Encoding.Unicode.GetBytes(builder.ToString());
+        byte[] buffer = new byte[20 + pathBytes.Length];
+        // DROPFILES header: pFiles = 20, pt = (0, 0), fNC = 0, fWide = 1
+        buffer[0] = 20;
+        buffer[16] = 1;
+        Buffer.BlockCopy(pathBytes, 0, buffer, 20, pathBytes.Length);
+        IntPtr hGlobal = GlobalAlloc(0x0042, (UIntPtr)buffer.Length);
+        if (hGlobal == IntPtr.Zero) return false;
+        IntPtr ptr = GlobalLock(hGlobal);
+        if (ptr == IntPtr.Zero) {
+            GlobalFree(hGlobal);
+            return false;
+        }
+        try {
+            Marshal.Copy(buffer, 0, ptr, buffer.Length);
+        } finally {
+            GlobalUnlock(hGlobal);
+        }
+        bool opened = false;
+        for (int i = 0; i < 6; i++) {
+            if (OpenClipboard(IntPtr.Zero)) { opened = true; break; }
+            Thread.Sleep(20);
+        }
+        if (!opened) {
+            GlobalFree(hGlobal);
+            return false;
+        }
+        try {
+            if (!EmptyClipboard()) {
+                GlobalFree(hGlobal);
+                return false;
+            }
+            if (SetClipboardData(15, hGlobal) == IntPtr.Zero) {
+                GlobalFree(hGlobal);
+                return false;
+            }
+            return true;
+        } finally {
+            CloseClipboard();
+        }
     }
 }
 '@
@@ -707,6 +764,40 @@ function Press-Key($params, $window) {
     return @{ pressed = $true; dispatchMode = 'keyboard' }
 }
 
+function Upload-Files($params, $window) {
+    $element = Get-Reference $window $params.ref
+    if (!$element.Current.IsEnabled) { Fail 'The target Windows control is disabled.' }
+    $paths = @($params.filePaths | ForEach-Object { [string]$_ })
+    if ($paths.Count -eq 0) { Fail 'Supply at least one existing local file path for page_upload.' }
+    foreach ($path in $paths) {
+        if (![IO.Path]::IsPathRooted($path) -or !(Test-Path -LiteralPath $path -PathType Leaf)) {
+            Fail "Desktop upload file does not exist or is not a regular file: $path"
+        }
+    }
+    if ([MearlWin32]::IsIconic($window.hwnd)) {
+        Fail 'The Windows window is minimized. Restore it before uploading files.'
+    }
+    if ([MearlWin32]::GetForegroundWindow() -ne $window.hwnd) {
+        [void][MearlWin32]::SetForegroundWindow($window.hwnd)
+        for ($i = 0; $i -lt 10 -and [MearlWin32]::GetForegroundWindow() -ne $window.hwnd; $i++) {
+            Start-Sleep -Milliseconds 30
+        }
+    }
+    if ([MearlWin32]::GetForegroundWindow() -ne $window.hwnd) {
+        Fail 'File upload paste requires the Windows target window in the foreground.'
+    }
+    try { $element.SetFocus() } catch {}
+    Start-Sleep -Milliseconds 40
+    if (![MearlWin32]::SetClipboardFiles($paths)) {
+        Fail 'Windows could not stage the selected files on the clipboard.'
+    }
+    if (![MearlWin32]::Press($window.hwnd, [byte]0x56, [byte[]]@(17))) {
+        Fail 'File upload paste requires the Windows target window in the foreground and no physical modifier keys held.'
+    }
+    Start-Sleep -Milliseconds 200
+    return @{ uploaded = $true; fileCount = $paths.Count; dispatchMode = 'clipboard' }
+}
+
 function Invoke-Request([string]$command, $params) {
     switch ($command) {
         'apps' { return Get-AppOptions }
@@ -771,6 +862,11 @@ function Invoke-Request([string]$command, $params) {
         'matches' { return Test-Control $params $window }
         'pressKey' {
             $result = Press-Key $params $window
+            $window.capture = $null
+            return $result
+        }
+        'upload' {
+            $result = Upload-Files $params $window
             $window.capture = $null
             return $result
         }

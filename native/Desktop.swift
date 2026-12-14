@@ -822,6 +822,112 @@ private final class Desktop {
         return ["dragged": true]
     }
 
+    private func focusForPaste(_ app: NSRunningApplication, _ window: Window, _ element: AXUIElement,
+                               deadline: Double?) async throws {
+        let root = AXUIElementCreateApplication(app.processIdentifier)
+        func isElementFocused() -> Bool {
+            guard let focused = elementAttribute(root, kAXFocusedUIElementAttribute) else { return false }
+            return CFEqual(focused, element) || isWithin(focused, roots: [element])
+        }
+        if isElementFocused() { return }
+        _ = AXUIElementSetAttributeValue(element, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+        try await Task.sleep(for: .milliseconds(40))
+        try checkActionDeadline(deadline)
+        try requireActionsResumed()
+        if isElementFocused() { return }
+        if let rect = frame(element), let windowBounds = frame(window.element) {
+            let clipped = windowBounds.intersection(rect)
+            if !clipped.isNull, !clipped.isEmpty {
+                let point = CGPoint(x: clipped.midX, y: clipped.midY)
+                if mouseTargetsWindow(at: point, window: window, captureID: nil),
+                   let down = CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown, mouseCursorPosition: point, mouseButton: .left),
+                   let up = CGEvent(mouseEventSource: nil, mouseType: .leftMouseUp, mouseCursorPosition: point, mouseButton: .left) {
+                    down.post(tap: .cghidEventTap)
+                    up.post(tap: .cghidEventTap)
+                    try await Task.sleep(for: .milliseconds(60))
+                    try checkActionDeadline(deadline)
+                    try requireActionsResumed()
+                }
+            }
+        }
+    }
+
+    private func upload(_ app: NSRunningApplication, _ window: Window, _ params: [String: Any],
+                        deadline: Double?) async throws -> [String: Any] {
+        let element = try referencedElement(app, window, params)
+        guard attribute(element, kAXEnabledAttribute) as? Bool != false else {
+            throw Failure(message: "The target macOS control is disabled.")
+        }
+        guard let paths = params["filePaths"] as? [String], !paths.isEmpty else {
+            throw Failure(message: "Supply at least one existing local file path for page_upload.")
+        }
+        var fileURLs: [NSURL] = []
+        for path in paths {
+            var isDirectory: ObjCBool = false
+            guard path.hasPrefix("/"), FileManager.default.fileExists(atPath: path, isDirectory: &isDirectory), !isDirectory.boolValue else {
+                throw Failure(message: "Desktop upload file does not exist or is not a regular file: \(path)")
+            }
+            fileURLs.append(NSURL(fileURLWithPath: path))
+        }
+        guard let down = CGEvent(keyboardEventSource: nil, virtualKey: 9, keyDown: true),
+              let up = CGEvent(keyboardEventSource: nil, virtualKey: 9, keyDown: false) else {
+            throw Failure(message: "macOS could not create paste keyboard events.")
+        }
+        down.flags = .maskCommand
+        up.flags = .maskCommand
+        try await ensureForeground(app, window, deadline: deadline)
+        try await focusForPaste(app, window, element, deadline: deadline)
+        guard isForeground(app, window) else {
+            throw Failure(message: "The target window lost focus before pasting the files.")
+        }
+        try checkActionDeadline(deadline)
+        try requireActionsResumed()
+
+        let pasteboard = NSPasteboard.general
+        let savedItems: [[(NSPasteboard.PasteboardType, Data)]] = (pasteboard.pasteboardItems ?? []).map { item in
+            item.types.compactMap { type in
+                guard let data = item.data(forType: type) else { return nil }
+                return (type, data)
+            }
+        }
+        pasteboard.clearContents()
+        guard pasteboard.writeObjects(fileURLs) else {
+            throw Failure(message: "macOS could not stage the selected files on the clipboard.")
+        }
+        if fileURLs.count == 1, let fileURL = fileURLs.first as URL? {
+            let ext = fileURL.pathExtension.lowercased()
+            if ["png", "jpg", "jpeg", "gif", "webp", "tif", "tiff", "bmp", "heic"].contains(ext),
+               let image = NSImage(contentsOf: fileURL) {
+                if ext == "png", let rawPng = try? Data(contentsOf: fileURL) {
+                    pasteboard.addTypes([.png], owner: nil)
+                    pasteboard.setData(rawPng, forType: .png)
+                }
+                if let tiff = image.tiffRepresentation {
+                    pasteboard.addTypes([.tiff], owner: nil)
+                    pasteboard.setData(tiff, forType: .tiff)
+                }
+            }
+        }
+        let stagedChangeCount = pasteboard.changeCount
+        defer {
+            if pasteboard.changeCount == stagedChangeCount {
+                pasteboard.clearContents()
+                let restored: [NSPasteboardItem] = savedItems.compactMap { entries in
+                    guard !entries.isEmpty else { return nil }
+                    let item = NSPasteboardItem()
+                    for (type, data) in entries { item.setData(data, forType: type) }
+                    return item
+                }
+                if !restored.isEmpty { _ = pasteboard.writeObjects(restored) }
+            }
+        }
+        window.capture = nil
+        down.post(tap: .cghidEventTap)
+        up.post(tap: .cghidEventTap)
+        try? await Task.sleep(for: .milliseconds(250))
+        return ["uploaded": true, "fileCount": paths.count, "dispatchMode": "clipboard"] as [String: Any]
+    }
+
     func run(_ command: String, _ params: [String: Any], deadline: Double?) async throws -> Any {
         switch command {
         case "apps": return appOptions(runningOnly: params["operation"] as? String == "attach")
@@ -867,7 +973,7 @@ private final class Desktop {
         }
         let window = try requireWindow(app, params)
         follow(app, tab: window)
-        if ["click", "clickPoint", "type", "scroll", "pressKey", "drag", "closeWindow"].contains(command) {
+        if ["click", "clickPoint", "type", "scroll", "pressKey", "drag", "upload", "closeWindow"].contains(command) {
             try requireActionsResumed()
         }
         switch command {
@@ -877,6 +983,7 @@ private final class Desktop {
         case "scroll": return try scroll(app, window, params)
         case "pressKey": return try await pressKey(app, window, params, deadline: deadline)
         case "drag": return try await drag(app, window, params, deadline: deadline)
+        case "upload": return try await upload(app, window, params, deadline: deadline)
         case "closeWindow":
             guard let button = elementAttribute(window.element, kAXCloseButtonAttribute) else {
                 throw Failure(message: "This window does not expose a close button.")

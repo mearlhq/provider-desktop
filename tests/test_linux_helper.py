@@ -115,7 +115,7 @@ class LinuxHelperTests(unittest.TestCase):
         params = self.attached()
         self.assertFalse(params['screenshot'])
         self.assertFalse(params['owned'])
-        self.assertEqual(params['unavailable'], ['page_press', 'page_drag'])
+        self.assertEqual(params['unavailable'], ['page_press', 'page_drag', 'page_upload'])
         tree = self.snapshot(params)['tree']
         self.assertNotIn('private-value', str(tree))
         self.assertEqual(next(child for child in tree['children'] if child['name'] == 'Search')['role'], 'textbox')
@@ -257,6 +257,41 @@ class LinuxHelperTests(unittest.TestCase):
         self.assertEqual(self.desktop.perform('clickPoint', point)['dispatchMode'], 'mouse')
         self.assertEqual(self.button.invoked, ['click'])
         self.assertEqual(calls, [(target, (22, 35), (22, 35), 0)])
+
+    def test_upload_stages_uri_list_focuses_control_and_pastes(self):
+        with patch('linux_helper.shutil.which', return_value=None):
+            self.desktop.x11 = SimpleNamespace(input_available=True, capture_available=False)
+            self.assertEqual(self.attached()['unavailable'], ['page_upload'])
+
+        focused = []
+        activated = []
+        pressed = []
+        clipboard_calls = []
+        target = SimpleNamespace(id=11)
+        self.window.get_component_iface = lambda: None
+        self.field.get_component_iface = lambda: SimpleNamespace(grab_focus=lambda: focused.append(True) or True)
+        self.desktop.x11 = SimpleNamespace(
+            input_available=True,
+            capture_available=False,
+            target=lambda *_: target,
+            activate=lambda *args: activated.append(args),
+            press=lambda *args: pressed.append(args),
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            sample = Path(tmp) / 'mobile ok.png'
+            sample.write_bytes(b'\x89PNG\r\n\x1a\n')
+            with (patch('linux_helper.shutil.which', return_value='/usr/bin/xclip'),
+                  patch('linux_helper.subprocess.run', side_effect=lambda argv, **kw: clipboard_calls.append((argv, kw['input'])))):
+                params = self.attached()
+                self.assertEqual(params['unavailable'], [])
+                refs = dict(all_refs(self.snapshot(params)['tree']))
+                result = self.desktop.perform('upload', {**params, 'ref': refs['Search'], 'filePaths': [str(sample)]})
+        self.assertEqual(result, {'uploaded': True, 'fileCount': 1, 'dispatchMode': 'clipboard'})
+        self.assertEqual(focused, [True])
+        self.assertEqual(len(activated), 1)
+        self.assertEqual(pressed, [(target, 'v', ['ctrl'])])
+        self.assertEqual(clipboard_calls[0][0], ['/usr/bin/xclip', '-selection', 'clipboard', '-t', 'text/uri-list', '-i'])
+        self.assertEqual(clipboard_calls[0][1], f'{sample.resolve().as_uri()}\r\n'.encode('utf-8'))
 
 
 class X11Tests(unittest.TestCase):

@@ -14,7 +14,7 @@ try {
   assert.equal(manifest.license, 'Apache-2.0');
   const binary = join(scratch, 'package', 'dist', 'desktop-helper');
   accessSync(binary, constants.X_OK);
-  execFileSync('lipo', [binary, '-verify_arch', 'arm64', 'x86_64']);
+  for (const arch of ['arm64', 'x86_64']) execFileSync('lipo', [binary, '-verify_arch', arch]);
   execFileSync('codesign', ['--verify', binary]);
   for (const relative of ['LICENSE', 'dist/runtime.js', 'dist/helper.js', 'dist/desktop-helper.ps1', 'dist/linux_helper.py', 'dist/linux_x11.py']) {
     execFileSync('tar', ['-tf', archive, `package/${relative}`]);

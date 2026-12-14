@@ -9,8 +9,10 @@ const appId = 'com.apple.TextEdit';
 const file = join(dir, `Mearl-${process.pid}.txt`);
 const args = ['--local'];
 
-function mearl(action, payload, browser) {
-  return JSON.parse(execFileSync('mearl', [action, ...args, ...(browser ? ['--browser', browser] : []),
+function mearl(action, payload, browser, session) {
+  return JSON.parse(execFileSync('mearl', [action, ...args,
+    ...(browser ? ['--browser', browser] : []),
+    ...(session ? ['--session', session] : []),
     ...(payload ? ['--payload', JSON.stringify(payload)] : [])], { encoding: 'utf8', timeout: 20_000 }));
 }
 
@@ -61,10 +63,31 @@ try {
     tabId, from: { x, y }, to: { x: x + 30, y }, dragMode: 'mouse', observe: false,
   }, browserId);
   assert.equal(drag.dragged, true);
+  const sampleImage = join(dir, 'sample.png');
+  writeFileSync(sampleImage, Buffer.from(
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2dIAAAAASUVORK5CYII=', 'base64'));
+  const freshSnapshot = mearl('page_snapshot', { tabId }, browserId).snapshot;
+  const freshInput = freshSnapshot.split('\n').find(line => line.includes('[textbox'))?.match(/@e\d+/);
+  assert(freshInput, 'Fresh snapshot has the TextEdit document body');
+  const uploaded = mearl('page_upload', {
+    tabId, selector: freshInput[0], files: [{ filePath: sampleImage }], observe: false,
+  }, browserId);
+  assert.equal(uploaded.uploaded, true);
+  assert.equal(uploaded.fileCount, 1);
+  assert.equal(uploaded.dispatchMode, 'clipboard');
+  const session = mearl('session_manage', { operation: 'new' }, browserId).session;
+  assert.equal(session.status, 'active');
+  const handedOff = mearl('session_manage', { operation: 'handoff', reason: 'Human review' }, browserId, session.sessionId).session;
+  assert.equal(handedOff.status, 'user');
+  assert.throws(() => mearl('tab_list', undefined, browserId, session.sessionId), /paused|handoff|user/i);
+  const resumed = mearl('session_manage', { operation: 'resume' }, browserId, session.sessionId).session;
+  assert.equal(resumed.status, 'active');
+  assert(mearl('tab_list', undefined, browserId, session.sessionId).tabs.length >= 1);
+  mearl('session_manage', { operation: 'end' }, browserId, session.sessionId);
   assert.throws(() => mearl('page_eval', { tabId, expression: '1' }, browserId), /page_eval/);
   mearl('tab_close', { tabId }, browserId);
   tabId = undefined;
-  console.log('Desktop CLI verified launch, tab list, snapshot, type, screenshot, physical click and drag, unsupported action, and window close.');
+  console.log('Desktop CLI verified launch, tab list, snapshot, type, screenshot, physical click/drag, upload, session handoff/resume, unsupported action, and window close.');
 } finally {
   if (browserId) {
     if (!owned && tabId) {

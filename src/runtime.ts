@@ -1,4 +1,5 @@
-import { readFileSync } from 'node:fs';
+import { readFileSync, statSync } from 'node:fs';
+import { isAbsolute } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { createHash } from 'node:crypto';
 import {
@@ -17,7 +18,7 @@ const { version, mearl: { provider } } = JSON.parse(readFileSync(new URL('../pac
 const { providerId, name, protocolVersion, browserType } = provider;
 const actions = [
   'tab_list', 'tab_close', 'page_snapshot', 'page_click', 'page_type',
-  'page_scroll', 'page_press', 'page_drag', 'page_wait', 'run_actions', 'browser_release',
+  'page_scroll', 'page_press', 'page_drag', 'page_upload', 'page_wait', 'run_actions', 'browser_release',
 ] satisfies ProviderAction[];
 const platform = process.platform === 'linux' ? 'linux' : process.platform === 'win32' ? 'windows' : 'macos';
 const appLabel = { macos: 'macOS App', windows: 'Windows App', linux: 'Linux App' }[platform];
@@ -78,6 +79,8 @@ async function invoke(request: ProviderActionContext): Promise<unknown> {
   if (entry.browser.control.kind !== 'provider' || !entry.browser.control.capabilities.actions.includes(action)) {
     if (platform === 'linux' && action === 'page_screenshot')
       throw new PageActionPreconditionError('Linux window screenshots require X11, python3-xlib, and Composite.');
+    if (platform === 'linux' && action === 'page_upload')
+      throw new PageActionPreconditionError('Linux file upload requires X11, python3-xlib, XTEST, and xclip.');
     if (platform === 'linux' && (action === 'page_press' || action === 'page_drag'))
       throw new PageActionPreconditionError('Linux physical input requires X11, python3-xlib, and XTEST. Use @eN for AT-SPI actions.');
     throw new PageActionPreconditionError(`${action} is unavailable for ${appLabel} windows.`);
@@ -186,6 +189,28 @@ async function invoke(request: ProviderActionContext): Promise<unknown> {
         if (typeof data.selector !== 'string' || !/^@e\d+$/.test(data.selector) || typeof data.text !== 'string')
           throw new PageActionPreconditionError('Use a text field @eN from page_snapshot and supply text.');
         return await call('type', { tabId: data.tabId, ref: data.selector, text: data.text, clearFirst: data.clearFirst === true });
+      }
+      case 'page_upload': {
+        validateOptions(action, data, ['selector', 'filePaths']);
+        if (typeof data.selector !== 'string' || !/^@e\d+$/.test(data.selector))
+          throw new PageActionPreconditionError('Use a control @eN from page_snapshot to target desktop file upload.');
+        if (!Array.isArray(data.filePaths) || data.filePaths.length === 0 || data.filePaths.length > 32)
+          throw new PageActionPreconditionError('Supply between 1 and 32 existing local file paths for page_upload.');
+        const filePaths: string[] = [];
+        for (const raw of data.filePaths) {
+          if (typeof raw !== 'string' || !isAbsolute(raw) || raw.includes('\0'))
+            throw new PageActionPreconditionError('page_upload requires absolute local file paths.');
+          let info;
+          try {
+            info = statSync(raw);
+          } catch {
+            throw new PageActionPreconditionError(`File not found for page_upload: ${raw}`);
+          }
+          if (!info.isFile())
+            throw new PageActionPreconditionError(`page_upload path must be a regular file: ${raw}`);
+          filePaths.push(raw);
+        }
+        return await call('upload', { tabId: data.tabId, ref: data.selector, filePaths });
       }
       case 'page_screenshot':
         validateOptions(action, data, ['format']);

@@ -16,7 +16,7 @@ if (process.platform === 'darwin') {
     });
     execFileSync('lipo', ['-create', ...binaries, '-output', 'dist/desktop-helper'], { stdio: 'inherit' });
     execFileSync('codesign', ['--force', '--sign', '-', 'dist/desktop-helper'], { stdio: 'inherit' });
-    execFileSync('lipo', ['dist/desktop-helper', '-verify_arch', 'arm64', 'x86_64'], { stdio: 'inherit' });
+    for (const arch of ['arm64', 'x86_64']) execFileSync('lipo', ['dist/desktop-helper', '-verify_arch', arch], { stdio: 'inherit' });
   } finally {
     rmSync(scratch, { recursive: true, force: true });
   }
