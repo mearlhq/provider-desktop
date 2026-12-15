@@ -41,7 +41,7 @@ jobs:
       - name: Install Linux desktop test dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y at-spi2-core dbus-x11 gir1.2-atspi-2.0 gir1.2-gtk-3.0 openbox python3-gi python3-xlib xauth xvfb
+          sudo apt-get install -y at-spi2-core dbus-x11 gir1.2-atspi-2.0 gir1.2-gtk-3.0 openbox python3-gi python3-xlib xauth xclip xvfb
       - name: Exercise the bundled helper against a GTK app
         env:
           NO_AT_BRIDGE: '0'
