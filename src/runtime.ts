@@ -152,22 +152,27 @@ async function invoke(request: ProviderActionContext): Promise<unknown> {
         throw new PageActionPreconditionError('Timed out waiting for the desktop control.');
       }
       case 'page_snapshot': {
-        validateOptions(action, data, ['depth', 'maxChars', 'maxNodes', 'mode']);
+        validateOptions(action, data, ['depth', 'maxChars', 'maxNodes', 'mode', 'ocr']);
         if (data.mode !== undefined && data.mode !== 'full')
           throw new PageActionPreconditionError(`${appLabel} snapshots support mode full.`);
+        const ocr = data.ocr ?? 'auto';
+        if (ocr !== 'auto' && ocr !== 'always' && ocr !== 'off')
+          throw new PageActionPreconditionError(`${appLabel} snapshots support ocr of auto, always, or off.`);
         const maxNodes = bounded(data.maxNodes, 'maxNodes', 200, 1000);
         const maxChars = bounded(data.maxChars, 'maxChars', 24_000, 200_000);
         const depth = bounded(data.depth, 'depth', 15, 40);
-        const { tree, truncated, warnings } = await call<{
-          tree: SnapshotNodeBase; truncated: boolean; warnings?: string[];
+        const { tree, truncated, warnings, ocrCount } = await call<{
+          tree: SnapshotNodeBase; truncated: boolean; warnings?: string[]; ocrCount?: number;
         }>('snapshot', {
-          tabId: data.tabId, maxNodes, depth,
+          tabId: data.tabId, maxNodes, depth, ocr,
         });
         const lines: string[] = [];
         formatSnapshotNode(tree, 0, lines);
         const result = formatSnapshotWithLimits(lines, { maxChars, maxNodes });
         return {
-          ...result, truncated: result.truncated || truncated, mode: 'full', source: 'ax',
+          ...result, truncated: result.truncated || truncated, mode: 'full',
+          source: ocrCount && ocrCount > 0 ? 'ax+ocr' : 'ax',
+          ...(ocrCount && ocrCount > 0 ? { ocrCount } : {}),
           ...(warnings?.length ? { warnings } : {}),
         };
       }
@@ -178,11 +183,11 @@ async function invoke(request: ProviderActionContext): Promise<unknown> {
             throw new PageActionPreconditionError('Desktop window coordinate clicks support clickMode auto or mouse.');
           return await call('clickPoint', { tabId: data.tabId, point: data.point, mouseOnly: data.clickMode === 'mouse' });
         }
-        if (data.clickMode !== undefined && data.clickMode !== 'auto')
-          throw new PageActionPreconditionError('Desktop control reference clicks support clickMode auto.');
+        if (data.clickMode !== undefined && data.clickMode !== 'auto' && data.clickMode !== 'mouse')
+          throw new PageActionPreconditionError('Desktop control reference clicks support clickMode auto or mouse.');
         if (data.point !== undefined || typeof data.selector !== 'string' || !/^@e\d+$/.test(data.selector))
           throw new PageActionPreconditionError('Use a control @eN from page_snapshot or a point from page_screenshot.');
-        return await call('click', { tabId: data.tabId, ref: data.selector });
+        return await call('click', { tabId: data.tabId, ref: data.selector, mouseOnly: data.clickMode === 'mouse' });
       }
       case 'page_type': {
         validateOptions(action, data, ['selector', 'text', 'clearFirst']);

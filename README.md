@@ -42,8 +42,8 @@ mearl browser_list --connector '<connector>'
 
 ## 操作与焦点
 
-- `page_snapshot` 的 `full` 模式读取 macOS 无障碍树、Windows UI Automation 树或 Linux AT-SPI 树。可访问的菜单项、下拉框、弹窗和文件选择器使用普通控件引用。菜单打开后重新获取快照来查找菜单项。
-- `page_click` 通过 `@eN` 调用控件支持的动作。使用截图坐标时，`auto` 模式优先尝试结构化操作。物理点击要求目标窗口在前台，且点击位置无遮挡。
+- `page_snapshot` 的 `full` 模式读取 macOS 无障碍树、Windows UI Automation 树或 Linux AT-SPI 树。可访问的菜单项、下拉框、弹窗和文件选择器使用普通控件引用。菜单打开后重新获取快照来查找菜单项。支持可选参数 `ocr: "auto" | "always" | "off"`（默认 `auto`）：当无障碍树稀疏或存在无子节点的自绘容器（如 Canvas、Flutter 等）时，自动调用系统 OCR 补盲（macOS 使用原生 Vision `VNRecognizeTextRequest`，Windows 使用 WinRT `Windows.Media.Ocr.OcrEngine`，Linux 在 X11 且安装 `tesseract` 时启用），过滤已有无障碍节点覆盖区域后为遗漏文本分配 `@eN`（`ocr_text`）并返回 `source: "ax+ocr"`。
+- `page_click` 通过 `@eN` 调用控件支持的动作；对于 OCR 生成的 `@eN` 引用，也会直接换算窗口坐标，先在 `auto` 模式下探测下方无障碍控件尝试静默点击，未命中再回退到前台物理点击（也可显式传 `clickMode: "mouse"`），若窗口自快照后移动或缩放会自动拒绝以防误点；`page_drag` 同样支持 OCR `@eN` 端点。使用截图坐标时，`auto` 模式优先尝试结构化操作。物理点击要求目标窗口在前台，且点击位置无遮挡。
 - `page_type` 写入可编辑控件。`page_scroll` 使用控件暴露的垂直滚动条。多处可滚动时，用 `@eN` 指定控件或滚动容器。
 - `page_wait` 可等待文本、快照引用的状态或指定时长。`page_press` 支持常用键，可用 macOS 的确认或取消无障碍动作处理部分窗口。物理按键和拖动要求目标窗口在前台。坐标拖动也需要当前窗口的截图。
 - `page_upload` 支持向 `@eN` 对应的目标控件粘贴本地文件（通过 `files` 或 `filePaths` 传入 1–32 个本地文件）。操作会将目标窗口带到前台并聚焦该控件，通过系统剪贴板写入文件并触发粘贴（macOS 为 `Cmd+V`，并在单张图片时同时写入文件 URL 与 PNG/TIFF 图像数据，粘贴后若剪贴板未变化则自动恢复原内容；Windows 通过 `CF_HDROP` 剪贴板格式并发送 `Ctrl+V`；Linux 仅在 X11 且安装 `python3-xlib`、`XTEST` 和 `xclip` 时可用，通过 `text/uri-list` 并发送 `Ctrl+V`，Wayland 下不可用）。实际接收附件或粘贴图片的效果取决于目标 App 本身对剪贴板粘贴的支持。

@@ -2,6 +2,7 @@ import AppKit
 import ApplicationServices
 import Foundation
 import ScreenCaptureKit
+import Vision
 
 private struct Failure: Error {
     var message: String
@@ -50,10 +51,18 @@ private func processStart(_ pid: pid_t) -> String? {
     return "\(info.pbi_start_tvsec):\(info.pbi_start_tvusec)"
 }
 
+private struct OcrTarget {
+    let windowID: CGWindowID
+    let windowFrame: CGRect
+    let normalizedCenter: CGPoint
+    let text: String
+}
+
 private final class Window {
     let id: Int
     let element: AXUIElement
     var refs: [String: AXUIElement] = [:]
+    var ocrRefs: [String: OcrTarget] = [:]
     var capture: (windowID: CGWindowID, frame: CGRect, width: Int, height: Int)?
 
     init(id: Int, element: AXUIElement) {
@@ -213,10 +222,36 @@ private final class Desktop {
         return window
     }
 
-    private func snapshot(_ app: NSRunningApplication, _ window: Window, maxNodes: Int, maxDepth: Int) -> [String: Any] {
+    private func recognizeText(in image: CGImage) throws -> [(text: String, box: CGRect)] {
+        let request = VNRecognizeTextRequest()
+        request.recognitionLevel = .accurate
+        request.usesLanguageCorrection = true
+        request.automaticallyDetectsLanguage = true
+        request.recognitionLanguages = ["zh-Hans", "en-US"]
+        let handler = VNImageRequestHandler(cgImage: image, options: [:])
+        try handler.perform([request])
+        let observations = request.results ?? []
+        var items: [(text: String, box: CGRect)] = []
+        for observation in observations {
+            guard let candidate = observation.topCandidates(1).first else { continue }
+            let text = candidate.string.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !text.isEmpty else { continue }
+            items.append((text: text, box: observation.boundingBox))
+        }
+        return items
+    }
+
+    private func snapshot(_ app: NSRunningApplication, _ window: Window, maxNodes: Int, maxDepth: Int,
+                          ocrMode: String = "auto") async -> [String: Any] {
         var refs: [String: AXUIElement] = [:]
+        var ocrRefs: [String: OcrTarget] = [:]
         var truncated = false
         var visited = Set<AXUIElement>()
+        let windowBounds = frame(window.element)
+        let windowArea = windowBounds.map { max(1.0, $0.width * $0.height) } ?? 0
+        var axTextRects: [CGRect] = []
+        var axTextCount = 0
+        var hasLargeOpaqueContainer = false
         func walk(_ target: AXUIElement, depth: Int) -> [String: Any]? {
             guard depth <= maxDepth, refs.count < maxNodes else { truncated = true; return nil }
             guard visited.insert(target).inserted else { return nil }
@@ -227,13 +262,28 @@ private final class Desktop {
             refs[ref] = target
             var node: [String: Any] = ["role": roleName(axRole), "name": String(name.prefix(1000)), "ref": ref]
             let secure = string(target, kAXSubroleAttribute) == kAXSecureTextFieldSubrole
-            if !secure, let value = string(target, kAXValueAttribute), !value.isEmpty {
+            let valueText = secure ? nil : string(target, kAXValueAttribute)
+            if let value = valueText, !value.isEmpty {
                 node["value"] = String(value.prefix(1000))
             }
             if let enabled = attribute(target, kAXEnabledAttribute) as? Bool, !enabled { node["disabled"] = true }
             if attribute(target, kAXFocusedAttribute) as? Bool == true { node["focused"] = true }
             var children = attribute(target, kAXChildrenAttribute) as? [AXUIElement] ?? []
             if depth == 1 { children += windowExtras(app, window) }
+            let hasText = !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                || !(valueText?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+            if depth > 1, let rect = frame(target), rect.width > 0, rect.height > 0 {
+                if hasText {
+                    axTextCount += 1
+                    if let wb = windowBounds, rect.width < wb.width * 0.85 || rect.height < wb.height * 0.35 {
+                        axTextRects.append(rect)
+                    }
+                }
+                if children.isEmpty && windowArea > 10_000 && (rect.width * rect.height) / windowArea >= 0.35 &&
+                    ["AXGroup", "AXScrollArea", "AXUnknown", "AXWebArea", "AXImage"].contains(axRole) {
+                    hasLargeOpaqueContainer = true
+                }
+            }
             var nodes: [[String: Any]] = []
             for child in children {
                 if let result = walk(child, depth: depth + 1) { nodes.append(result) }
@@ -242,9 +292,72 @@ private final class Desktop {
             if !nodes.isEmpty { node["children"] = nodes }
             return node
         }
-        let tree = walk(window.element, depth: 1) ?? ["role": "window", "name": ""]
+        var tree = walk(window.element, depth: 1) ?? ["role": "window", "name": ""]
+        var warnings: [String] = []
+        let shouldRunOcr: Bool
+        switch ocrMode {
+        case "off":
+            shouldRunOcr = false
+        case "always":
+            shouldRunOcr = true
+        default:
+            let sparse = refs.count <= 12 || (axTextCount <= 3 && windowArea >= 10_000) || hasLargeOpaqueContainer
+            shouldRunOcr = sparse && CGPreflightScreenCaptureAccess()
+        }
+        var ocrNodes: [[String: Any]] = []
+        if shouldRunOcr && refs.count < maxNodes {
+            if !CGPreflightScreenCaptureAccess() {
+                warnings.append("OCR fallback requires Screen Recording permission.")
+            } else if let bounds = windowBounds, bounds.width >= 20, bounds.height >= 20 {
+                do {
+                    let (filter, target, _) = try await captureWindow(app, window)
+                    let config = SCStreamConfiguration()
+                    config.width = max(1, Int((filter.contentRect.width * CGFloat(filter.pointPixelScale)).rounded()))
+                    config.height = max(1, Int((filter.contentRect.height * CGFloat(filter.pointPixelScale)).rounded()))
+                    config.ignoreShadowsSingleWindow = true
+                    let image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
+                    if let current = frame(window.element), sameBounds(current, target.frame) {
+                        let rawItems = try recognizeText(in: image)
+                        let sorted = rawItems.sorted { a, b in
+                            let ay = 1.0 - a.box.midY
+                            let by = 1.0 - b.box.midY
+                            if abs(ay - by) > 0.015 { return ay < by }
+                            return a.box.minX < b.box.minX
+                        }
+                        for item in sorted {
+                            if refs.count + ocrRefs.count >= maxNodes {
+                                truncated = true
+                                break
+                            }
+                            let nx = item.box.midX
+                            let ny = 1.0 - item.box.midY
+                            let screenPoint = CGPoint(x: current.minX + nx * current.width,
+                                                      y: current.minY + ny * current.height)
+                            if axTextRects.contains(where: { $0.contains(screenPoint) }) { continue }
+                            nextRef += 1
+                            let ref = "@e\(nextRef)"
+                            ocrRefs[ref] = OcrTarget(windowID: target.windowID, windowFrame: current,
+                                                     normalizedCenter: CGPoint(x: nx, y: ny), text: item.text)
+                            ocrNodes.append(["role": "ocr_text", "name": String(item.text.prefix(1000)), "ref": ref])
+                        }
+                    }
+                } catch {
+                    if ocrMode == "always" {
+                        warnings.append("OCR fallback failed: \(error.localizedDescription)")
+                    }
+                }
+            }
+        }
+        if !ocrNodes.isEmpty {
+            var existingChildren = tree["children"] as? [[String: Any]] ?? []
+            existingChildren.append(["role": "group", "name": "OCR fallback", "children": ocrNodes])
+            tree["children"] = existingChildren
+        }
         window.refs = refs
-        return ["tree": tree, "truncated": truncated]
+        window.ocrRefs = ocrRefs
+        var result: [String: Any] = ["tree": tree, "truncated": truncated, "ocrCount": ocrNodes.count]
+        if !warnings.isEmpty { result["warnings"] = warnings }
+        return result
     }
 
     private func referencedElement(_ app: NSRunningApplication, _ window: Window, _ params: [String: Any]) throws -> AXUIElement {
@@ -769,12 +882,77 @@ private final class Desktop {
         return ["pressed": true, "dispatchMode": "keyboard"]
     }
 
+    private func clickOcr(_ app: NSRunningApplication, _ window: Window, _ ref: String, _ ocr: OcrTarget,
+                          mouseOnly: Bool, deadline: Double?) async throws -> [String: Any] {
+        guard let bounds = frame(window.element), sameBounds(bounds, ocr.windowFrame) else {
+            window.ocrRefs.removeAll()
+            throw Failure(message: "The macOS window moved or resized since the OCR snapshot. Run page_snapshot again.")
+        }
+        let location = CGPoint(x: bounds.minX + ocr.normalizedCenter.x * bounds.width,
+                               y: bounds.minY + ocr.normalizedCenter.y * bounds.height)
+        let appRoot = AXUIElementCreateApplication(app.processIdentifier)
+        if !mouseOnly {
+            var hit: AXUIElement?
+            if AXUIElementCopyElementAtPosition(appRoot, Float(location.x), Float(location.y), &hit) == .success, let hit {
+                let ancestors = ancestry(hit)
+                let candidates: [AXUIElement]
+                if let index = ancestors.firstIndex(of: window.element) {
+                    candidates = Array(ancestors[..<index])
+                } else if elementAttribute(hit, kAXWindowAttribute).map({ CFEqual($0, window.element) }) == true {
+                    candidates = [hit]
+                } else {
+                    candidates = []
+                }
+                for element in candidates {
+                    guard attribute(element, kAXEnabledAttribute) as? Bool != false else {
+                        throw Failure(message: "The macOS control under this OCR target is disabled.")
+                    }
+                    if let action = clickAction(element) {
+                        try checkActionDeadline(deadline)
+                        window.capture = nil
+                        try perform(action, on: element)
+                        return ["clicked": true, "target": ref, "dispatchMode": "ax", "via": "ocr"]
+                    }
+                }
+            }
+        }
+        try await ensureForeground(app, window, deadline: deadline)
+        guard let currentBounds = frame(window.element), sameBounds(currentBounds, ocr.windowFrame) else {
+            window.ocrRefs.removeAll()
+            throw Failure(message: "The macOS window moved or resized. Run page_snapshot again.")
+        }
+        guard mouseTargetsWindow(at: location, window: window, captureID: ocr.windowID) else {
+            throw Failure(message: "The OCR target point is obstructed or macOS could not verify its target window.")
+        }
+        guard isForeground(app, window) else {
+            throw Failure(message: "The target window lost focus before clicking the OCR target.")
+        }
+        try checkActionDeadline(deadline)
+        guard let down = CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown, mouseCursorPosition: location, mouseButton: .left),
+              let up = CGEvent(mouseEventSource: nil, mouseType: .leftMouseUp, mouseCursorPosition: location, mouseButton: .left) else {
+            throw Failure(message: "macOS could not create the mouse events.")
+        }
+        window.capture = nil
+        down.post(tap: .cghidEventTap)
+        up.post(tap: .cghidEventTap)
+        return ["clicked": true, "target": ref, "dispatchMode": "mouse", "via": "ocr"]
+    }
+
     private func drag(_ app: NSRunningApplication, _ window: Window, _ params: [String: Any],
                       deadline: Double?) async throws -> [String: Any] {
         guard let bounds = frame(window.element) else { throw Failure(message: "The target window has no bounds.") }
         func position(_ input: Any?) throws -> (point: CGPoint, windowID: CGWindowID?) {
-            if let ref = input as? String, let elementBounds = frame(try referencedElement(app, window, ["ref": ref])) {
-                return (CGPoint(x: elementBounds.midX, y: elementBounds.midY), nil)
+            if let ref = input as? String {
+                if let ocr = window.ocrRefs[ref] {
+                    guard sameBounds(bounds, ocr.windowFrame) else {
+                        throw Failure(message: "The macOS window moved or resized since the OCR snapshot. Run page_snapshot again.")
+                    }
+                    return (CGPoint(x: bounds.minX + ocr.normalizedCenter.x * bounds.width,
+                                    y: bounds.minY + ocr.normalizedCenter.y * bounds.height), ocr.windowID)
+                }
+                if let elementBounds = frame(try referencedElement(app, window, ["ref": ref])) {
+                    return (CGPoint(x: elementBounds.midX, y: elementBounds.midY), nil)
+                }
             }
             guard let raw = input as? [String: Any], let x = raw["x"] as? Double, let y = raw["y"] as? Double,
                   let capture = window.capture, capture.frame == bounds, x >= 0, y >= 0,
@@ -952,7 +1130,7 @@ private final class Desktop {
             }
             throw Failure(message: "The App has not exited. Check for a confirmation dialog.", precondition: false)
         case "release":
-            windows[app.processIdentifier]?.forEach { window in window.refs.removeAll(); window.capture = nil }
+            windows[app.processIdentifier]?.forEach { window in window.refs.removeAll(); window.ocrRefs.removeAll(); window.capture = nil }
             return true
         case "windows":
             let axApp = AXUIElementCreateApplication(app.processIdentifier)
@@ -978,7 +1156,9 @@ private final class Desktop {
         }
         switch command {
         case "snapshot":
-            return snapshot(app, window, maxNodes: params["maxNodes"] as? Int ?? 200, maxDepth: params["depth"] as? Int ?? 15)
+            return await snapshot(app, window, maxNodes: params["maxNodes"] as? Int ?? 200,
+                                  maxDepth: params["depth"] as? Int ?? 15,
+                                  ocrMode: params["ocr"] as? String ?? "auto")
         case "matches": return matches(app, window, params)
         case "scroll": return try scroll(app, window, params)
         case "pressKey": return try await pressKey(app, window, params, deadline: deadline)
@@ -1004,11 +1184,20 @@ private final class Desktop {
             throw Failure(message: "The window is still open. Check for a confirmation dialog.", precondition: false)
         case "clickPoint": return try await clickPoint(app, window, params, deadline: deadline)
         case "click":
+            if let ref = params["ref"] as? String, let ocr = window.ocrRefs[ref] {
+                return try await clickOcr(app, window, ref, ocr, mouseOnly: params["mouseOnly"] as? Bool == true, deadline: deadline)
+            }
+            if params["mouseOnly"] as? Bool == true {
+                throw Failure(message: "Desktop AX control reference clicks support clickMode auto.")
+            }
             let element = try referencedElement(app, window, params)
             window.capture = nil
             try press(element)
             return ["clicked": true, "target": params["ref"] as? String ?? ""] as [String: Any]
         case "type":
+            if let ref = params["ref"] as? String, window.ocrRefs[ref] != nil {
+                throw Failure(message: "OCR references support page_click and page_drag. Click the target to focus it, then use page_press or re-snapshot.")
+            }
             let element = try referencedElement(app, window, params)
             var settable: DarwinBoolean = false
             guard let text = params["text"] as? String, attribute(element, kAXEnabledAttribute) as? Bool != false,

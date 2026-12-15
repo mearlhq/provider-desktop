@@ -14,13 +14,17 @@ from linux_helper import (
     DesktopLaunchers,
     Failure,
     SessionState,
+    Window,
+    dedupe_ocr_items,
     discover_graphical_session_env,
     hydrate_graphical_session_env,
     is_ephemeral_tmp_subdir,
     parse_systemd_environment,
+    parse_tesseract_tsv,
     read_desktop_process_environment,
     read_systemd_user_environment,
     sanitize_launch_env,
+    should_run_ocr,
 )
 from linux_x11 import X11, png_image
 
@@ -600,3 +604,60 @@ class GraphicalSessionDiscoveryTests(unittest.TestCase):
         self.assertEqual(refreshed, [True])
         self.assertEqual(result['pid'], 501)
         self.assertNotIn('accessibilityMessage', result)
+
+    def test_ocr_helpers_parse_dedupe_and_trigger_policy(self):
+        self.assertFalse(should_run_ocr('off', 1, 0, 500_000, True))
+        self.assertTrue(should_run_ocr('always', 200, 100, 500_000, False))
+        self.assertTrue(should_run_ocr('auto', 5, 2, 500_000, False))
+        self.assertTrue(should_run_ocr('auto', 40, 20, 500_000, True))
+        self.assertFalse(should_run_ocr('auto', 40, 20, 500_000, False))
+
+        tsv = '\n'.join([
+            'level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext',
+            '5\t1\t1\t1\t1\t1\t10\t20\t40\t16\t92\tSave',
+            '5\t1\t1\t1\t1\t2\t55\t20\t50\t16\t88\tDraft',
+            '5\t1\t1\t1\t2\t1\t12\t60\t80\t18\t95\tConfirm',
+            '5\t1\t1\t1\t3\t1\t12\t90\t40\t18\t12\tNoise',
+        ])
+        parsed = parse_tesseract_tsv(tsv)
+        self.assertEqual(len(parsed), 2)
+        self.assertEqual(parsed[0][0], 'Save Draft')
+        self.assertEqual(parsed[1][0], 'Confirm')
+
+        # Window at (100, 200, 800, 600); "Save Draft" center = (157, 228) covered by AX rect
+        filtered = dedupe_ocr_items(parsed, (100, 200, 800, 600), [(105, 215, 110, 30)])
+        self.assertEqual(len(filtered), 1)
+        self.assertEqual(filtered[0][0], 'Confirm')
+        self.assertEqual((filtered[0][1], filtered[0][2]), (152, 269))
+
+    def test_ocr_ref_click_drag_and_stale_window_guard(self):
+        root = Node('desktop')
+        app = Node('application', 'CanvasApp', pid=601)
+        win = Node('frame', 'Canvas')
+        app.add(win)
+        root.add(app)
+        ax = SimpleNamespace(get_desktop=lambda _: root, StateType=States(), CoordType=SimpleNamespace(SCREEN=0))
+        drags = []
+        current_geom = [(10, 20, 800, 600)]
+        x11 = SimpleNamespace(
+            capture_available=True,
+            target=lambda pid, title, bounds: SimpleNamespace(id=77),
+            geometry=lambda target: current_geom[0],
+            drag=lambda target, p1, p2, dur: drags.append((target.id, p1, p2, dur)),
+        )
+        desktop = Desktop(ax, x11=x11, start=lambda pid: 's1')
+        window = Window(1, win)
+        window.ocr_refs['@e99'] = {'target_id': 77, 'geometry': (10, 20, 800, 600), 'x': 220, 'y': 140, 'text': 'Submit'}
+
+        res = desktop.click(window, {'pid': 601, 'ref': '@e99'})
+        self.assertEqual(res, {'clicked': True, 'target': '@e99', 'dispatchMode': 'mouse', 'via': 'ocr'})
+        self.assertEqual(drags, [(77, (220, 140), (220, 140), 0)])
+
+        with self.assertRaisesRegex(Failure, 'OCR references support page_click and page_drag'):
+            desktop.type_into(window, {'ref': '@e99', 'text': 'hello'})
+
+        # Window moved -> stale OCR ref rejected
+        current_geom[0] = (50, 60, 800, 600)
+        with self.assertRaisesRegex(Failure, 'moved or resized'):
+            desktop.click(window, {'pid': 601, 'ref': '@e99'})
+        self.assertEqual(window.ocr_refs, {})

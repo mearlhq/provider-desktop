@@ -354,7 +354,7 @@ function Get-Windows($target) {
         $known = $target.windows[$key]
         if ($null -eq $known) {
             $script:nextTab++
-            $known = @{ id = $script:nextTab; refs = @{}; capture = $null; element = $element; hwnd = [IntPtr]$info.NativeWindowHandle }
+            $known = @{ id = $script:nextTab; refs = @{}; ocrRefs = @{}; capture = $null; element = $element; hwnd = [IntPtr]$info.NativeWindowHandle }
         }
         $known.element = $element
         $current[$key] = $known
@@ -515,10 +515,21 @@ function Read-Node($element, $window, $state, [int]$depth) {
     if ($role -eq 'edit') { $role = 'textbox' }
     if ($name.Length -gt 1000) { $name = $name.Substring(0, 1000) }
     $node = @{ ref = $ref; role = $role; name = [string]$name; disabled = !$info.IsEnabled; focused = $info.HasKeyboardFocus }
+    $hasText = ![string]::IsNullOrWhiteSpace([string]$name)
     if (!$info.IsPassword) {
         $raw = Get-ControlText $element
         if ($raw) {
             $node.value = $raw.Substring(0, [Math]::Min($raw.Length, 1000))
+            if (![string]::IsNullOrWhiteSpace([string]$raw)) { $hasText = $true }
+        }
+    }
+    $bounds = $info.BoundingRectangle
+    if ($depth -gt 1 -and !$info.IsOffscreen -and !$bounds.IsEmpty -and $bounds.Width -gt 0 -and $bounds.Height -gt 0) {
+        if ($hasText) {
+            $state.axTextCount++
+            if ($state.windowWidth -gt 0 -and ($bounds.Width -lt ($state.windowWidth * 0.85) -or $bounds.Height -lt ($state.windowHeight * 0.35))) {
+                $state.axTextRects.Add($bounds)
+            }
         }
     }
     $children = [Collections.Generic.List[object]]::new()
@@ -528,6 +539,10 @@ function Read-Node($element, $window, $state, [int]$depth) {
             if ($nodeChild) { $children.Add($nodeChild) }
         } catch [System.Windows.Automation.ElementNotAvailableException] {}
         if ($state.truncated) { break }
+    }
+    if ($depth -gt 1 -and $children.Count -eq 0 -and !$info.IsOffscreen -and !$bounds.IsEmpty -and $state.windowArea -gt 10000 -and
+        (($bounds.Width * $bounds.Height) / $state.windowArea) -ge 0.35 -and $role -in @('pane', 'custom', 'group', 'document', 'image')) {
+        $state.hasLargeOpaque = $true
     }
     if ($children.Count) { $node.children = $children.ToArray() }
     return $node
@@ -609,6 +624,15 @@ function Get-Bounds($window) {
 
 function Get-Point($inputPoint, $window) {
     if ($inputPoint -is [string]) {
+        $ocr = $window.ocrRefs[[string]$inputPoint]
+        if ($ocr) {
+            $rect = Get-Bounds $window
+            if ("$($rect.Left),$($rect.Top),$($rect.Right),$($rect.Bottom)" -ne $ocr.key) {
+                $window.ocrRefs.Clear()
+                Fail 'The Windows window moved or resized since the OCR snapshot. Run page_snapshot again.'
+            }
+            return @{ x = [int]$ocr.x; y = [int]$ocr.y }
+        }
         $info = (Get-Reference $window $inputPoint).Current
         if ($info.IsOffscreen -or $info.BoundingRectangle.IsEmpty) { Fail 'The referenced Windows control is offscreen.' }
         $rect = $info.BoundingRectangle
@@ -622,6 +646,90 @@ function Get-Point($inputPoint, $window) {
         Fail 'Take a fresh page_screenshot and supply points within the unchanged Windows window.'
     }
     return @{ x = [int]($rect.Left + [Math]::Floor($inputPoint.x)); y = [int]($rect.Top + [Math]::Floor($inputPoint.y)) }
+}
+
+function Invoke-WindowOcr($window, $state) {
+    $nodes = [Collections.Generic.List[object]]::new()
+    try {
+        $rect = Get-Bounds $window
+        $width = $rect.Right - $rect.Left
+        $height = $rect.Bottom - $rect.Top
+        if ($width -lt 20 -or $height -lt 20 -or $width -gt 8192 -or $height -gt 8192 -or ([long]$width * $height) -gt 20000000) {
+            return @{ nodes = @(); warning = $null }
+        }
+        $null = [Windows.Media.Ocr.OcrEngine, Windows.Foundation, ContentType = WindowsRuntime]
+        $null = [Windows.Graphics.Imaging.BitmapDecoder, Windows.Foundation, ContentType = WindowsRuntime]
+        $null = [Windows.Storage.Streams.InMemoryRandomAccessStream, Windows.Foundation, ContentType = WindowsRuntime]
+        $null = [Windows.Storage.Streams.DataWriter, Windows.Foundation, ContentType = WindowsRuntime]
+        $engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromUserProfileLanguages()
+        if (!$engine) { return @{ nodes = @(); warning = 'Windows OCR engine is unavailable for current profile languages.' } }
+        $bitmap = [Drawing.Bitmap]::new($width, $height)
+        $stream = [IO.MemoryStream]::new()
+        try {
+            $graphics = [Drawing.Graphics]::FromImage($bitmap)
+            try {
+                $dc = $graphics.GetHdc()
+                try {
+                    if (![MearlWin32]::PrintWindow($window.hwnd, $dc, 2) -and ![MearlWin32]::PrintWindow($window.hwnd, $dc, 0)) {
+                        return @{ nodes = @(); warning = 'The Windows App declined window capture for OCR.' }
+                    }
+                } finally { $graphics.ReleaseHdc($dc) }
+            } finally { $graphics.Dispose() }
+            $bitmap.Save($stream, [Drawing.Imaging.ImageFormat]::Png)
+            $bytes = $stream.ToArray()
+        } finally { $stream.Dispose(); $bitmap.Dispose() }
+
+        $asTaskGeneric = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {
+            $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1'
+        })[0]
+        function Await-WinRT($op, $resultType) {
+            $task = $asTaskGeneric.MakeGenericMethod($resultType).Invoke($null, @($op))
+            $task.Wait() | Out-Null
+            return $task.Result
+        }
+        $ras = [Windows.Storage.Streams.InMemoryRandomAccessStream]::new()
+        $writer = [Windows.Storage.Streams.DataWriter]::new($ras)
+        $writer.WriteBytes($bytes)
+        $writer.StoreAsync().GetResults() | Out-Null
+        $ras.Seek(0)
+        $decoder = Await-WinRT ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($ras)) ([Windows.Graphics.Imaging.BitmapDecoder])
+        $softBitmap = Await-WinRT ($decoder.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap])
+        $ocrResult = Await-WinRT ($engine.RecognizeAsync($softBitmap)) ([Windows.Media.Ocr.OcrResult])
+        $boundsKey = "$($rect.Left),$($rect.Top),$($rect.Right),$($rect.Bottom)"
+        foreach ($line in $ocrResult.Lines) {
+            if ($state.count -ge $state.max) { $state.truncated = $true; break }
+            $text = [string]$line.Text
+            if ([string]::IsNullOrWhiteSpace($text)) { continue }
+            $minX = [double]::PositiveInfinity; $minY = [double]::PositiveInfinity
+            $maxX = 0.0; $maxY = 0.0
+            foreach ($word in $line.Words) {
+                $r = $word.BoundingRect
+                if ($r.X -lt $minX) { $minX = $r.X }
+                if ($r.Y -lt $minY) { $minY = $r.Y }
+                if (($r.X + $r.Width) -gt $maxX) { $maxX = $r.X + $r.Width }
+                if (($r.Y + $r.Height) -gt $maxY) { $maxY = $r.Y + $r.Height }
+            }
+            if ([double]::IsInfinity($minX)) { continue }
+            $cx = [int]($rect.Left + ($minX + $maxX) / 2.0)
+            $cy = [int]($rect.Top + ($minY + $maxY) / 2.0)
+            $pt = [System.Windows.Point]::new($cx, $cy)
+            $covered = $false
+            foreach ($existing in $state.axTextRects) {
+                if ($existing.Contains($pt)) { $covered = $true; break }
+            }
+            if ($covered) { continue }
+            $state.count++
+            $script:nextRef++
+            $ref = '@e' + $script:nextRef
+            $trimmed = $text.Trim()
+            if ($trimmed.Length -gt 1000) { $trimmed = $trimmed.Substring(0, 1000) }
+            $window.ocrRefs[$ref] = @{ key = $boundsKey; x = $cx; y = $cy; text = $trimmed }
+            $nodes.Add(@{ ref = $ref; role = 'ocr_text'; name = $trimmed })
+        }
+        return @{ nodes = $nodes.ToArray(); warning = $null }
+    } catch {
+        return @{ nodes = @(); warning = "OCR fallback failed: $($_.Exception.Message)" }
+    }
 }
 
 function Read-Screenshot($window) {
@@ -816,7 +924,7 @@ function Invoke-Request([string]$command, $params) {
     $target = Get-Application $params
     switch ($command) {
         'release' {
-            foreach ($item in $target.windows.Values) { $item.refs.Clear(); $item.capture = $null }
+            foreach ($item in $target.windows.Values) { $item.refs.Clear(); $item.ocrRefs.Clear(); $item.capture = $null }
             return $true
         }
         'close' {
@@ -839,16 +947,70 @@ function Invoke-Request([string]$command, $params) {
     switch ($command) {
         'snapshot' {
             $window.refs.Clear()
-            $state = @{ count = 0; max = $params.maxNodes; depth = $params.depth; truncated = $false }
+            $window.ocrRefs.Clear()
+            $winW = 0; $winH = 0
+            try {
+                $r = Get-Bounds $window
+                $winW = $r.Right - $r.Left
+                $winH = $r.Bottom - $r.Top
+            } catch {}
+            $state = @{
+                count = 0; max = $params.maxNodes; depth = $params.depth; truncated = $false
+                axTextCount = 0; axTextRects = [Collections.Generic.List[object]]::new()
+                windowWidth = $winW; windowHeight = $winH; windowArea = [double]($winW * $winH)
+                hasLargeOpaque = $false
+            }
             $tree = Read-Node $window.element $window $state 1
-            return @{ tree = $tree; truncated = $state.truncated }
+            $ocrMode = if ($params.ocr) { [string]$params.ocr } else { 'auto' }
+            $warnings = [Collections.Generic.List[string]]::new()
+            $ocrCount = 0
+            $shouldOcr = $false
+            if ($ocrMode -eq 'always') { $shouldOcr = $true }
+            elseif ($ocrMode -eq 'auto') {
+                $shouldOcr = ($state.count -le 12) -or ($state.axTextCount -le 3 -and $state.windowArea -ge 10000) -or $state.hasLargeOpaque
+            }
+            if ($shouldOcr -and $state.count -lt $state.max) {
+                $ocr = Invoke-WindowOcr $window $state
+                if ($ocr.nodes -and $ocr.nodes.Count -gt 0) {
+                    $ocrCount = $ocr.nodes.Count
+                    $ocrGroup = @{ role = 'group'; name = 'OCR fallback'; children = $ocr.nodes }
+                    if ($tree.children) { $tree.children = @($tree.children) + @($ocrGroup) }
+                    else { $tree.children = @($ocrGroup) }
+                } elseif ($ocrMode -eq 'always' -and $ocr.warning) {
+                    $warnings.Add($ocr.warning)
+                }
+            }
+            $res = @{ tree = $tree; truncated = $state.truncated; ocrCount = $ocrCount }
+            if ($warnings.Count -gt 0) { $res.warnings = $warnings.ToArray() }
+            return $res
         }
         'click' {
+            $ocr = $window.ocrRefs[[string]$params.ref]
+            if ($ocr) {
+                $pt = Get-Point ([string]$params.ref) $window
+                if (!$params.mouseOnly) {
+                    $action = Get-PointAction $pt $window
+                    if ($action) {
+                        $window.capture = $null
+                        Invoke-Control $action
+                        return @{ clicked = $true; target = $params.ref; dispatchMode = 'uia'; via = 'ocr' }
+                    }
+                }
+                if (![MearlWin32]::Drag($window.hwnd, $pt.x, $pt.y, $pt.x, $pt.y, 0)) {
+                    Fail 'Physical input requires the Windows target in the foreground and unobstructed endpoints.'
+                }
+                $window.capture = $null
+                return @{ clicked = $true; target = $params.ref; dispatchMode = 'mouse'; via = 'ocr' }
+            }
+            if ($params.mouseOnly) { Fail 'Desktop UIA control reference clicks support clickMode auto.' }
             Invoke-Control (Get-ControlAction (Get-Reference $window $params.ref))
             $window.capture = $null
             return @{ clicked = $true; target = $params.ref; dispatchMode = 'uia' }
         }
         'type' {
+            if ($window.ocrRefs[[string]$params.ref]) {
+                Fail 'OCR references support page_click and page_drag. Click the target to focus it, then use page_press or re-snapshot.'
+            }
             $element = Get-Reference $window $params.ref
             $result = Set-ControlText $element $params $window
             $window.capture = $null

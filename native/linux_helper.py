@@ -245,11 +245,84 @@ ROLE_NAMES = {
 }
 
 
+def should_run_ocr(ocr_mode, total_nodes, ax_text_count, window_area, has_large_opaque=False):
+    if ocr_mode == 'off':
+        return False
+    if ocr_mode == 'always':
+        return True
+    return total_nodes <= 12 or (ax_text_count <= 3 and window_area >= 10_000) or has_large_opaque
+
+
+def parse_tesseract_tsv(tsv_text):
+    lines = {}
+    for row in tsv_text.splitlines()[1:]:
+        parts = row.split('\t')
+        if len(parts) < 12:
+            continue
+        text = parts[11].strip()
+        if not text:
+            continue
+        try:
+            left = int(parts[6])
+            top = int(parts[7])
+            width = int(parts[8])
+            height = int(parts[9])
+            conf = float(parts[10])
+        except ValueError:
+            continue
+        if width <= 0 or height <= 0 or conf < 30:
+            continue
+        key = (parts[1], parts[2], parts[3], parts[4])
+        entry = lines.get(key)
+        if entry is None:
+            lines[key] = [left, top, left + width, top + height, [text]]
+        else:
+            entry[0] = min(entry[0], left)
+            entry[1] = min(entry[1], top)
+            entry[2] = max(entry[2], left + width)
+            entry[3] = max(entry[3], top + height)
+            entry[4].append(text)
+    items = []
+    for x1, y1, x2, y2, words in lines.values():
+        joined = ' '.join(words).strip()
+        if joined:
+            items.append((joined, (x1, y1, x2 - x1, y2 - y1)))
+    items.sort(key=lambda item: (item[1][1] // 14, item[1][0]))
+    return items
+
+
+def dedupe_ocr_items(ocr_items, geometry, ax_text_rects):
+    win_x, win_y, win_w, win_h = geometry
+    filtered = []
+    for text, (left, top, width, height) in ocr_items:
+        cx = win_x + left + width // 2
+        cy = win_y + top + height // 2
+        if any(rx <= cx <= rx + rw and ry <= cy <= ry + rh for rx, ry, rw, rh in ax_text_rects):
+            continue
+        filtered.append((text, cx, cy))
+    return filtered
+
+
+def run_tesseract_ocr(png_bytes, runner=subprocess.run, which=shutil.which):
+    binary = which('tesseract')
+    if not binary:
+        return None, 'Linux OCR fallback requires tesseract to be installed.'
+    try:
+        proc = runner(
+            [binary, 'stdin', 'stdout', '--psm', '6', 'tsv'],
+            input=png_bytes, check=True, timeout=8, capture_output=True,
+        )
+    except (OSError, subprocess.SubprocessError) as error:
+        return None, f'Linux OCR fallback failed: {error}'
+    return parse_tesseract_tsv(proc.stdout.decode('utf-8', 'replace')), None
+
+
 @dataclass
 class Window:
     id: int
     node: object
     refs: dict = field(default_factory=dict)
+    ocr_refs: dict = field(default_factory=dict)
     capture: tuple | None = None
 
 
@@ -595,10 +668,17 @@ class Desktop:
 
     def snapshot(self, window, params):
         depth, limit = params['depth'], params['maxNodes']
+        ocr_mode = params.get('ocr') or 'auto'
         seen = []
         refs = {}
+        ocr_refs = {}
         tree = {'role': 'window', 'name': ''}
         truncated = False
+        window_rect = self.bounds(window.node)
+        window_area = (window_rect[2] * window_rect[3]) if window_rect else 0
+        ax_text_rects = []
+        ax_text_count = 0
+        has_large_opaque = False
         for node, level in self.walk(window.node, depth, limit):
             if len(refs) >= limit:
                 truncated = True
@@ -610,7 +690,8 @@ class Desktop:
             normalized_role = ROLE_NAMES.get(role, role.replace(' ', '') or 'unknown')
             if role == 'text' and self.has(states, 'EDITABLE'):
                 normalized_role = 'textbox'
-            item = {'ref': ref, 'role': normalized_role, 'name': self.titled(node)[:1000], 'children': []}
+            titled = self.titled(node)[:1000]
+            item = {'ref': ref, 'role': normalized_role, 'name': titled, 'children': []}
             if not self.available(states):
                 item['disabled'] = True
             if self.has(states, 'FOCUSED'):
@@ -620,6 +701,17 @@ class Desktop:
             value = self.value(node, role)
             if value is not None:
                 item['value'] = value
+            if level > 0:
+                rect = self.bounds(node)
+                has_text = bool(titled.strip() or (isinstance(value, str) and value.strip()))
+                if rect:
+                    if has_text:
+                        ax_text_count += 1
+                        if window_rect and (rect[2] < window_rect[2] * 0.85 or rect[3] < window_rect[3] * 0.35):
+                            ax_text_rects.append(rect)
+                    if safe(node.get_child_count, 0) == 0 and window_area > 10_000 and (
+                            (rect[2] * rect[3]) / window_area >= 0.35):
+                        has_large_opaque = True
             refs[ref] = node
             if level == 0:
                 tree = item
@@ -627,13 +719,44 @@ class Desktop:
                 seen[level - 1]['children'].append(item)
             seen[level:] = [item]
             truncated |= level == depth and safe(node.get_child_count, 0) > 0
+
+        warnings = []
+        ocr_nodes = []
+        if should_run_ocr(ocr_mode, len(refs), ax_text_count, window_area, has_large_opaque) and len(refs) < limit:
+            if self.x11 and getattr(self.x11, 'capture_available', False):
+                try:
+                    target = self.x11.target(params['pid'], self.titled(window.node), window_rect)
+                    png, geometry = self.x11.screenshot(target)
+                    items, warning = run_tesseract_ocr(png)
+                    if warning and ocr_mode == 'always':
+                        warnings.append(warning)
+                    if items:
+                        for text, cx, cy in dedupe_ocr_items(items, geometry, ax_text_rects):
+                            if len(refs) + len(ocr_refs) >= limit:
+                                truncated = True
+                                break
+                            self.next_ref += 1
+                            ref = f'@e{self.next_ref}'
+                            ocr_refs[ref] = {'target_id': target.id, 'geometry': geometry, 'x': cx, 'y': cy, 'text': text[:1000]}
+                            ocr_nodes.append({'ref': ref, 'role': 'ocr_text', 'name': text[:1000], 'children': []})
+                except Exception as error:
+                    if ocr_mode == 'always':
+                        warnings.append(f'Linux OCR fallback failed: {error}')
+            elif ocr_mode == 'always':
+                warnings.append('Linux OCR fallback requires X11 window screenshots and tesseract.')
+
+        if ocr_nodes:
+            tree.setdefault('children', []).append({'role': 'group', 'name': 'OCR fallback', 'children': ocr_nodes})
         window.refs = refs
-        result = {'tree': tree, 'truncated': truncated}
-        if len(refs) == 1 and not truncated:
-            result['warnings'] = [
+        window.ocr_refs = ocr_refs
+        result = {'tree': tree, 'truncated': truncated, 'ocrCount': len(ocr_nodes)}
+        if len(refs) == 1 and not truncated and not ocr_nodes:
+            warnings.append(
                 'The AT-SPI snapshot contains only the window frame. '
                 'For web page content, use the browser extension or a CDP connection.'
-            ]
+            )
+        if warnings:
+            result['warnings'] = warnings
         return result
 
     def ancestors(self, node, root):
@@ -669,7 +792,26 @@ class Desktop:
         return False
 
     def click(self, window, params):
-        node = self.reference(window, params.get('ref'))
+        ref = params.get('ref')
+        ocr = window.ocr_refs.get(ref)
+        if ocr is not None:
+            point = (ocr['x'], ocr['y'])
+            if not params.get('mouseOnly') and self.click_accessible_point(window, point):
+                window.capture = None
+                return {'clicked': True, 'target': ref, 'dispatchMode': 'ax', 'via': 'ocr'}
+            if not self.x11:
+                raise Failure('Clicking this OCR target requires X11 physical input (python3-xlib and XTEST).')
+            target = self.x11.target(params['pid'], self.titled(window.node), self.bounds(window.node))
+            if (target.id, self.x11.geometry(target)) != (ocr['target_id'], ocr['geometry']):
+                window.ocr_refs.clear()
+                raise Failure('The Linux window moved or resized since the OCR snapshot. Run page_snapshot again.')
+            self.check_deadline()
+            self.x11.drag(target, point, point, 0)
+            window.capture = None
+            return {'clicked': True, 'target': ref, 'dispatchMode': 'mouse', 'via': 'ocr'}
+        if params.get('mouseOnly'):
+            raise Failure('Desktop AT-SPI control reference clicks support clickMode auto.')
+        node = self.reference(window, ref)
         if not self.available(self.states(node)):
             raise Failure('The Linux control is disabled.')
         window.capture = None
@@ -678,6 +820,8 @@ class Desktop:
         return {'clicked': True, 'dispatchMode': 'ax'}
 
     def type_into(self, window, params):
+        if params.get('ref') in window.ocr_refs:
+            raise Failure('OCR references support page_click and page_drag. Click the target to focus it, then use page_press or re-snapshot.')
         node = self.reference(window, params.get('ref'))
         editable = safe(node.get_editable_text_iface)
         if not editable or not self.available(self.states(node)):
@@ -708,8 +852,10 @@ class Desktop:
         return {'typed': True, 'textLength': len(text.encode('utf-16-le')) // 2}
 
     def bounds(self, node):
-        component = safe(node.get_component_iface)
-        extent = safe(lambda: component.get_extents(self.ax.CoordType.SCREEN)) if component else None
+        getter = getattr(node, 'get_component_iface', None)
+        component = safe(getter) if getter else None
+        extents_fn = getattr(component, 'get_extents', None) if component else None
+        extent = safe(lambda: extents_fn(self.ax.CoordType.SCREEN)) if extents_fn else None
         if extent and extent.width > 0 and extent.height > 0:
             return extent.x, extent.y, extent.width, extent.height
         return None
@@ -719,7 +865,8 @@ class Desktop:
         seen = {node}
         for _ in range(40):
             self.check_deadline()
-            component = safe(node.get_component_iface)
+            getter = getattr(node, 'get_component_iface', None)
+            component = safe(getter) if getter else None
             if component is None:
                 break
             child = safe(lambda: component.get_accessible_at_point(*point, self.ax.CoordType.SCREEN))
@@ -865,6 +1012,7 @@ class Desktop:
         if cmd == 'release':
             for window in app.windows.values():
                 window.refs.clear()
+                window.ocr_refs.clear()
                 window.capture = None
             return True
         window = self.window_for(app, params)
@@ -938,6 +1086,13 @@ class Desktop:
 
         def position(point):
             if isinstance(point, str):
+                ocr = window.ocr_refs.get(point)
+                if ocr is not None:
+                    current = self.x11.geometry(target)
+                    if (target.id, current) != (ocr['target_id'], ocr['geometry']):
+                        window.ocr_refs.clear()
+                        raise Failure('The Linux window moved or resized since the OCR snapshot. Run page_snapshot again.')
+                    return ocr['x'], ocr['y']
                 rect = self.bounds(self.reference(window, point))
                 if rect is None:
                     raise Failure('The Linux control is not visible.')
