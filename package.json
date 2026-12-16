@@ -1,6 +1,6 @@
 {
   "name": "@mearl/provider-desktop",
-  "version": "0.1.5",
+  "version": "0.1.6",
   "description": "Control native macOS, Windows and Linux windows with Mearl",
   "license": "Apache-2.0",
   "type": "module",
