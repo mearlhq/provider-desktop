@@ -1,8 +1,14 @@
 # Desktop App Provider
 
-[简体中文](README.md) | [English](README.en.md)
+[![Mearl GitHub Stars](https://img.shields.io/github/stars/mearlhq/mearl?style=social&label=Mearl)](https://github.com/mearlhq/mearl)
+[![npm](https://img.shields.io/npm/v/@mearl/provider-desktop?color=2563eb)](https://www.npmjs.com/package/@mearl/provider-desktop)
+[![npm downloads](https://img.shields.io/npm/dm/@mearl/provider-desktop?color=2563eb)](https://www.npmjs.com/package/@mearl/provider-desktop)
+[![CI](https://github.com/mearlhq/provider-desktop/actions/workflows/ci.yml/badge.svg)](https://github.com/mearlhq/provider-desktop/actions/workflows/ci.yml)
+[![License](https://img.shields.io/github/license/mearlhq/provider-desktop?color=64748b)](LICENSE)
 
-Use Mearl to control native macOS, Windows, and Linux apps. Each app instance has a `browserId`. Each accessible window has a `tabId`.
+[简体中文](README.md) · [English](README.en.md) · [Mearl](https://github.com/mearlhq/mearl/blob/main/README.en.md) · [Installation](https://mearlhq.github.io/mearl/en/installation.html)
+
+Official desktop app provider for [Mearl](https://github.com/mearlhq/mearl) to control native macOS, Windows, and Linux apps. Each app instance has a `browserId`. Each accessible window has a `tabId`.
 
 ## Installation
 

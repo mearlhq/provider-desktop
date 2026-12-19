@@ -1,8 +1,14 @@
 # 桌面 App Provider
 
-[简体中文](README.md) | [English](README.en.md)
+[![Mearl GitHub Stars](https://img.shields.io/github/stars/mearlhq/mearl?style=social&label=Mearl)](https://github.com/mearlhq/mearl)
+[![npm](https://img.shields.io/npm/v/@mearl/provider-desktop?color=2563eb)](https://www.npmjs.com/package/@mearl/provider-desktop)
+[![npm downloads](https://img.shields.io/npm/dm/@mearl/provider-desktop?color=2563eb)](https://www.npmjs.com/package/@mearl/provider-desktop)
+[![CI](https://github.com/mearlhq/provider-desktop/actions/workflows/ci.yml/badge.svg)](https://github.com/mearlhq/provider-desktop/actions/workflows/ci.yml)
+[![License](https://img.shields.io/github/license/mearlhq/provider-desktop?color=64748b)](LICENSE)
 
-通过 Mearl 控制 macOS、Windows 和 Linux 原生 App。每个 App 实例有一个 `browserId`，每个可访问的窗口有自己的 `tabId`。
+[简体中文](README.md) · [English](README.en.md) · [Mearl 主仓](https://github.com/mearlhq/mearl) · [安装指南](https://mearlhq.github.io/mearl/installation.html)
+
+[Mearl](https://github.com/mearlhq/mearl) 官方桌面 App Provider，用于控制 macOS、Windows 和 Linux 原生应用。每个 App 实例有一个 `browserId`，每个可访问的窗口有自己的 `tabId`。
 
 ## 安装和接入
 
