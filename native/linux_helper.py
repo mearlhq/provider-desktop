@@ -581,7 +581,7 @@ class Desktop:
         clipboard = bool(physical and shutil.which('xclip'))
         unavailable = []
         if not physical:
-            unavailable.extend(['page_press', 'page_drag', 'page_upload'])
+            unavailable.extend(['page_press', 'page_drag', 'page_hover', 'page_upload'])
         elif not clipboard:
             unavailable.append('page_upload')
         result = {'appId': app.id, 'title': app.title, 'pid': app.pid, 'started': app.started, 'owned': app.owned,
@@ -793,10 +793,14 @@ class Desktop:
 
     def click(self, window, params):
         ref = params.get('ref')
+        button = params.get('button') or 'left'
+        click_count = int(params.get('clickCount') or 1)
+        modifiers = params.get('modifiers') or []
+        force_mouse = bool(params.get('mouseOnly')) or button != 'left' or click_count > 1 or bool(modifiers)
         ocr = window.ocr_refs.get(ref)
         if ocr is not None:
             point = (ocr['x'], ocr['y'])
-            if not params.get('mouseOnly') and self.click_accessible_point(window, point):
+            if not force_mouse and self.click_accessible_point(window, point):
                 window.capture = None
                 return {'clicked': True, 'target': ref, 'dispatchMode': 'ax', 'via': 'ocr'}
             if not self.x11:
@@ -806,23 +810,48 @@ class Desktop:
                 window.ocr_refs.clear()
                 raise Failure('The Linux window moved or resized since the OCR snapshot. Run page_snapshot again.')
             self.check_deadline()
-            self.x11.drag(target, point, point, 0)
+            if button == 'left' and click_count == 1 and not modifiers and not hasattr(self.x11, 'click'):
+                self.x11.drag(target, point, point, 0)
+            else:
+                self.x11.click(target, point, button=button, click_count=click_count, modifiers=modifiers)
             window.capture = None
-            return {'clicked': True, 'target': ref, 'dispatchMode': 'mouse', 'via': 'ocr'}
-        if params.get('mouseOnly'):
-            raise Failure('Desktop AT-SPI control reference clicks support clickMode auto.')
+            return {'clicked': True, 'target': ref, 'dispatchMode': 'mouse', 'via': 'ocr',
+                    **({'button': button} if button != 'left' else {}),
+                    **({'clickCount': click_count} if click_count != 1 else {})}
         node = self.reference(window, ref)
         if not self.available(self.states(node)):
             raise Failure('The Linux control is disabled.')
+        if force_mouse:
+            if not self.x11:
+                raise Failure('Linux physical mouse clicks require X11, python3-xlib, and XTEST.')
+            rect = self.bounds(node)
+            if not rect:
+                raise Failure('The referenced Linux control has no screen bounds.')
+            point = (rect[0] + rect[2] // 2, rect[1] + rect[3] // 2)
+            target = self.x11.target(params['pid'], self.titled(window.node), self.bounds(window.node))
+            self.check_deadline()
+            self.x11.click(target, point, button=button, click_count=click_count, modifiers=modifiers)
+            window.capture = None
+            return {'clicked': True, 'target': ref, 'dispatchMode': 'mouse', 'button': button, 'clickCount': click_count}
         window.capture = None
         if not self.action(node, CLICK_ACTIONS):
             raise Failure('This Linux control does not expose an AT-SPI click action.')
         return {'clicked': True, 'dispatchMode': 'ax'}
 
     def type_into(self, window, params):
-        if params.get('ref') in window.ocr_refs:
-            raise Failure('OCR references support page_click and page_drag. Click the target to focus it, then use page_press or re-snapshot.')
-        node = self.reference(window, params.get('ref'))
+        if params.get('ref') == ':focus':
+            focused = None
+            for candidate, _ in self.walk(window.node, 40, 1500):
+                if self.has(self.states(candidate), 'FOCUSED') and safe(candidate.get_editable_text_iface):
+                    focused = candidate
+                    break
+            if focused is None:
+                raise Failure('Focus an editable Linux AT-SPI control before calling page_type with ":focus".')
+            node = focused
+        else:
+            if params.get('ref') in window.ocr_refs:
+                raise Failure('OCR references support page_click, page_hover, and page_drag. Click the target to focus it, then call page_type with selector ":focus".')
+            node = self.reference(window, params.get('ref'))
         editable = safe(node.get_editable_text_iface)
         if not editable or not self.available(self.states(node)):
             raise Failure('This Linux control does not expose a writable AT-SPI text field.')
@@ -896,15 +925,21 @@ class Desktop:
             if not containers:
                 containers = [window.node]
 
+        direction = params['direction']
+        horizontal = direction in ('left', 'right')
         for container in containers:
             if container != selected and container != window.node and self.role(container) != 'scroll pane':
                 continue
             candidates = [container, *self.child_nodes(container)]
-            bars = [candidate for candidate in candidates if self.role(candidate) == 'scroll bar' and (
-                self.has(self.states(candidate), 'VERTICAL') or not self.has(self.states(candidate), 'HORIZONTAL')
-            ) and self.available(self.states(candidate))]
+            if horizontal:
+                bars = [candidate for candidate in candidates if self.role(candidate) == 'scroll bar'
+                        and self.has(self.states(candidate), 'HORIZONTAL') and self.available(self.states(candidate))]
+            else:
+                bars = [candidate for candidate in candidates if self.role(candidate) == 'scroll bar' and (
+                    self.has(self.states(candidate), 'VERTICAL') or not self.has(self.states(candidate), 'HORIZONTAL')
+                ) and self.available(self.states(candidate))]
             if len(bars) > 1:
-                raise Failure('Select the vertical Linux scrollbar by @eN.')
+                raise Failure(f"Select the {'horizontal' if horizontal else 'vertical'} Linux scrollbar by @eN.")
             if not bars:
                 continue
             value = safe(bars[0].get_value_iface)
@@ -915,17 +950,17 @@ class Desktop:
             current = safe(value.get_current_value)
             if any(value is None or not math.isfinite(value) for value in (minimum, maximum, current)) or maximum <= minimum:
                 continue
-            direction = params['direction']
             amount = (maximum - minimum) * min(1, params['distance'] / 2400)
             targets = {'top': minimum, 'bottom': maximum, 'up': max(minimum, current - amount),
-                       'down': min(maximum, current + amount)}
+                       'down': min(maximum, current + amount), 'left': max(minimum, current - amount),
+                       'right': min(maximum, current + amount)}
             target = targets[direction]
             self.check_deadline()
             if target != current and not safe(lambda: value.set_current_value(target), False):
                 raise Failure('The Linux App did not confirm scrolling.', False)
             window.capture = None
             return {'scrolled': current != target, 'direction': direction}
-        raise Failure('This Linux window does not expose a vertical AT-SPI scrollbar. Use a scrollbar or scroll area @eN.')
+        raise Failure(f"This Linux window does not expose a {'horizontal' if horizontal else 'vertical'} AT-SPI scrollbar. Use a scrollbar or scroll area @eN.")
 
     def matches(self, window, params):
         reference = params.get('ref')
@@ -1028,7 +1063,7 @@ class Desktop:
             return self.matches(window, params)
         if cmd == 'closeWindow':
             return self.close_window(app, window)
-        if cmd in ('screenshot', 'clickPoint', 'pressKey', 'drag', 'upload'):
+        if cmd in ('screenshot', 'clickPoint', 'hover', 'pressKey', 'drag', 'upload'):
             if not self.x11:
                 raise Failure('Linux physical input and window screenshots require an X11 session and python3-xlib.')
             return self.x11_action(cmd, app, window, params)
@@ -1106,15 +1141,29 @@ class Desktop:
                 raise Failure('Supply a point inside the target X11 window.')
             return current[0] + int(x), current[1] + int(y)
 
+        if cmd == 'hover':
+            point = position(params['ref'] if params.get('ref') else params['point'])
+            self.check_deadline()
+            self.x11.hover(target, point)
+            return {'hovered': True, 'dispatchMode': 'mouse'}
         if cmd == 'clickPoint':
             point = position(params['point'])
-            if not params.get('mouseOnly') and self.click_accessible_point(window, point):
+            button = params.get('button') or 'left'
+            click_count = int(params.get('clickCount') or 1)
+            modifiers = params.get('modifiers') or []
+            force_mouse = bool(params.get('mouseOnly')) or button != 'left' or click_count > 1 or bool(modifiers)
+            if not force_mouse and self.click_accessible_point(window, point):
                 window.capture = None
                 return {'clicked': True, 'dispatchMode': 'ax'}
             self.check_deadline()
-            self.x11.drag(target, point, point, 0)
+            if button == 'left' and click_count == 1 and not modifiers and not hasattr(self.x11, 'click'):
+                self.x11.drag(target, point, point, 0)
+            else:
+                self.x11.click(target, point, button=button, click_count=click_count, modifiers=modifiers)
             window.capture = None
-            return {'clicked': True, 'dispatchMode': 'mouse'}
+            return {'clicked': True, 'dispatchMode': 'mouse',
+                    **({'button': button} if button != 'left' else {}),
+                    **({'clickCount': click_count} if click_count != 1 else {})}
         start, end = position(params['from']), position(params['to'])
         self.check_deadline()
         self.x11.drag(target, start, end, params['durationMs'])

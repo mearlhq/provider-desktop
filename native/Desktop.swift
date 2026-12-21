@@ -423,6 +423,51 @@ private final class Desktop {
                 "data": png.base64EncodedString()]
     }
 
+    private func parseModifierFlags(_ modifiers: [String]) throws -> CGEventFlags {
+        let flags: [String: CGEventFlags] = [
+            "shift": .maskShift, "control": .maskControl, "ctrl": .maskControl,
+            "alt": .maskAlternate, "option": .maskAlternate,
+            "meta": .maskCommand, "command": .maskCommand, "cmd": .maskCommand,
+        ]
+        var combined = CGEventFlags()
+        for modifier in modifiers {
+            guard let flag = flags[modifier.lowercased()] else {
+                throw Failure(message: "Unsupported macOS keyboard modifier.")
+            }
+            combined.insert(flag)
+        }
+        return combined
+    }
+
+    private func postMouseClick(at location: CGPoint, button: String, clickCount: Int, modifiers: [String]) throws {
+        let flags = try parseModifierFlags(modifiers)
+        let mouseButton: CGMouseButton
+        let downType: CGEventType
+        let upType: CGEventType
+        switch button {
+        case "right":
+            mouseButton = .right; downType = .rightMouseDown; upType = .rightMouseUp
+        case "middle":
+            mouseButton = .center; downType = .otherMouseDown; upType = .otherMouseUp
+        default:
+            mouseButton = .left; downType = .leftMouseDown; upType = .leftMouseUp
+        }
+        for state in 1...Swift.max(1, clickCount) {
+            guard let down = CGEvent(mouseEventSource: nil, mouseType: downType, mouseCursorPosition: location, mouseButton: mouseButton),
+                  let up = CGEvent(mouseEventSource: nil, mouseType: upType, mouseCursorPosition: location, mouseButton: mouseButton) else {
+                throw Failure(message: "macOS could not create the mouse events.")
+            }
+            down.setIntegerValueField(.mouseEventClickState, value: Int64(state))
+            up.setIntegerValueField(.mouseEventClickState, value: Int64(state))
+            if !flags.isEmpty {
+                down.flags = flags
+                up.flags = flags
+            }
+            down.post(tap: .cghidEventTap)
+            up.post(tap: .cghidEventTap)
+        }
+    }
+
     private func clickPoint(_ app: NSRunningApplication, _ window: Window, _ params: [String: Any],
                             deadline: Double?) async throws -> [String: Any] {
         guard let capture = window.capture, let bounds = frame(window.element), bounds == capture.frame,
@@ -430,10 +475,14 @@ private final class Desktop {
               x.isFinite, y.isFinite, x >= 0, y >= 0, x < Double(capture.width), y < Double(capture.height) else {
             throw Failure(message: "Take a fresh page_screenshot and supply a point inside the unchanged macOS window.")
         }
+        let button = params["button"] as? String ?? "left"
+        let clickCount = params["clickCount"] as? Int ?? 1
+        let modifiers = params["modifiers"] as? [String] ?? []
+        let mouseOnly = params["mouseOnly"] as? Bool == true || button != "left" || clickCount > 1 || !modifiers.isEmpty
         let location = CGPoint(x: bounds.minX + x * bounds.width / CGFloat(capture.width),
                                y: bounds.minY + y * bounds.height / CGFloat(capture.height))
         let appRoot = AXUIElementCreateApplication(app.processIdentifier)
-        if params["mouseOnly"] as? Bool != true {
+        if !mouseOnly {
             var hit: AXUIElement?
             if AXUIElementCopyElementAtPosition(appRoot, Float(location.x), Float(location.y), &hit) == .success, let hit {
                 let ancestors = ancestry(hit)
@@ -470,14 +519,57 @@ private final class Desktop {
             throw Failure(message: "The target window lost focus before the click.")
         }
         try checkActionDeadline(deadline)
-        guard let down = CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown, mouseCursorPosition: location, mouseButton: .left),
-              let up = CGEvent(mouseEventSource: nil, mouseType: .leftMouseUp, mouseCursorPosition: location, mouseButton: .left) else {
-            throw Failure(message: "macOS could not create the mouse events.")
-        }
         window.capture = nil
-        down.post(tap: .cghidEventTap)
-        up.post(tap: .cghidEventTap)
-        return ["clicked": true, "dispatchMode": "mouse"]
+        try postMouseClick(at: location, button: button, clickCount: clickCount, modifiers: modifiers)
+        return ["clicked": true, "dispatchMode": "mouse", "button": button, "clickCount": clickCount]
+    }
+
+    private func hover(_ app: NSRunningApplication, _ window: Window, _ params: [String: Any],
+                       deadline: Double?) async throws -> [String: Any] {
+        guard let bounds = frame(window.element) else {
+            throw Failure(message: "The target window has no bounds.")
+        }
+        let location: CGPoint
+        let captureID: CGWindowID?
+        if let ref = params["ref"] as? String {
+            if let ocr = window.ocrRefs[ref] {
+                guard sameBounds(bounds, ocr.windowFrame) else {
+                    window.ocrRefs.removeAll()
+                    throw Failure(message: "The macOS window moved or resized since the OCR snapshot. Run page_snapshot again.")
+                }
+                location = CGPoint(x: bounds.minX + ocr.normalizedCenter.x * bounds.width,
+                                   y: bounds.minY + ocr.normalizedCenter.y * bounds.height)
+                captureID = ocr.windowID
+            } else {
+                let element = try referencedElement(app, window, ["ref": ref])
+                guard let elementBounds = frame(element), !elementBounds.isEmpty else {
+                    throw Failure(message: "The referenced macOS control has no screen bounds.")
+                }
+                location = CGPoint(x: elementBounds.midX, y: elementBounds.midY)
+                captureID = nil
+            }
+        } else if let point = params["point"] as? [String: Any], let x = point["x"] as? Double, let y = point["y"] as? Double,
+                  let capture = window.capture, capture.frame == bounds, x.isFinite, y.isFinite,
+                  x >= 0, y >= 0, x < Double(capture.width), y < Double(capture.height) {
+            location = CGPoint(x: bounds.minX + x * bounds.width / CGFloat(capture.width),
+                               y: bounds.minY + y * bounds.height / CGFloat(capture.height))
+            captureID = capture.windowID
+        } else {
+            throw Failure(message: "Use a current @eN or take a fresh page_screenshot for page_hover.")
+        }
+        try await ensureForeground(app, window, deadline: deadline)
+        guard mouseTargetsWindow(at: location, window: window, captureID: captureID) else {
+            throw Failure(message: "The hover point is obstructed or macOS could not verify its target window.")
+        }
+        guard isForeground(app, window) else {
+            throw Failure(message: "The target window lost focus before hover.")
+        }
+        try checkActionDeadline(deadline)
+        guard let move = CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: location, mouseButton: .left) else {
+            throw Failure(message: "macOS could not create the mouse move event.")
+        }
+        move.post(tap: .cghidEventTap)
+        return ["hovered": true, "dispatchMode": "mouse"]
     }
 
     private func mouseTargetsWindow(at point: CGPoint, window: Window, captureID: CGWindowID?) -> Bool {
@@ -624,10 +716,13 @@ private final class Desktop {
                 ancestry(selected).prefix { !CFEqual($0, window.element) }.map { $0 }
         }
         let direction = params["direction"] as? String ?? ""
+        let horizontal = direction == "left" || direction == "right"
         for candidate in candidates {
-            let bar = elementAttribute(candidate, kAXVerticalScrollBarAttribute) ??
+            let barAttr = horizontal ? kAXHorizontalScrollBarAttribute : kAXVerticalScrollBarAttribute
+            let excludedOrientation = horizontal ? kAXVerticalOrientationValue : kAXHorizontalOrientationValue
+            let bar = elementAttribute(candidate, barAttr) ??
                 (string(candidate, kAXRoleAttribute) == kAXScrollBarRole ? candidate : nil)
-            guard let bar, string(bar, kAXOrientationAttribute) != kAXHorizontalOrientationValue else { continue }
+            guard let bar, string(bar, kAXOrientationAttribute) != excludedOrientation else { continue }
             var writable: DarwinBoolean = false
             let min = (attribute(bar, kAXMinValueAttribute) as? NSNumber)?.doubleValue ?? 0
             let max = (attribute(bar, kAXMaxValueAttribute) as? NSNumber)?.doubleValue ?? 1
@@ -639,7 +734,7 @@ private final class Desktop {
                 switch direction {
                 case "top": target = min
                 case "bottom": target = max
-                case "up": target = Swift.max(min, value - step)
+                case "up", "left": target = Swift.max(min, value - step)
                 default: target = Swift.min(max, value + step)
                 }
                 let status = AXUIElementSetAttributeValue(bar, kAXValueAttribute as CFString, NSNumber(value: target))
@@ -647,14 +742,14 @@ private final class Desktop {
                 window.capture = nil
                 return ["scrolled": value != target, "direction": direction]
             }
-            let action = direction == "up" ? kAXDecrementAction : kAXIncrementAction
-            if ["up", "down"].contains(direction), availableActions(bar).contains(action), params["distance"] as? Int == 400 {
+            let action = (direction == "up" || direction == "left") ? kAXDecrementAction : kAXIncrementAction
+            if ["up", "down", "left", "right"].contains(direction), availableActions(bar).contains(action), params["distance"] as? Int == 400 {
                 try perform(action, on: bar)
                 window.capture = nil
                 return ["scrolled": true, "direction": direction]
             }
         }
-        throw Failure(message: "No vertical AX scrollbar supports this operation. Select an exposed scroll area by @eN.")
+        throw Failure(message: "No \(horizontal ? "horizontal" : "vertical") AX scrollbar supports this operation. Select an exposed scroll area by @eN.")
     }
 
     private func matches(_ app: NSRunningApplication, _ window: Window, _ params: [String: Any]) -> Bool {
@@ -883,7 +978,8 @@ private final class Desktop {
     }
 
     private func clickOcr(_ app: NSRunningApplication, _ window: Window, _ ref: String, _ ocr: OcrTarget,
-                          mouseOnly: Bool, deadline: Double?) async throws -> [String: Any] {
+                          mouseOnly: Bool, button: String, clickCount: Int, modifiers: [String],
+                          deadline: Double?) async throws -> [String: Any] {
         guard let bounds = frame(window.element), sameBounds(bounds, ocr.windowFrame) else {
             window.ocrRefs.removeAll()
             throw Failure(message: "The macOS window moved or resized since the OCR snapshot. Run page_snapshot again.")
@@ -891,7 +987,8 @@ private final class Desktop {
         let location = CGPoint(x: bounds.minX + ocr.normalizedCenter.x * bounds.width,
                                y: bounds.minY + ocr.normalizedCenter.y * bounds.height)
         let appRoot = AXUIElementCreateApplication(app.processIdentifier)
-        if !mouseOnly {
+        let forceMouse = mouseOnly || button != "left" || clickCount > 1 || !modifiers.isEmpty
+        if !forceMouse {
             var hit: AXUIElement?
             if AXUIElementCopyElementAtPosition(appRoot, Float(location.x), Float(location.y), &hit) == .success, let hit {
                 let ancestors = ancestry(hit)
@@ -928,14 +1025,9 @@ private final class Desktop {
             throw Failure(message: "The target window lost focus before clicking the OCR target.")
         }
         try checkActionDeadline(deadline)
-        guard let down = CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown, mouseCursorPosition: location, mouseButton: .left),
-              let up = CGEvent(mouseEventSource: nil, mouseType: .leftMouseUp, mouseCursorPosition: location, mouseButton: .left) else {
-            throw Failure(message: "macOS could not create the mouse events.")
-        }
         window.capture = nil
-        down.post(tap: .cghidEventTap)
-        up.post(tap: .cghidEventTap)
-        return ["clicked": true, "target": ref, "dispatchMode": "mouse", "via": "ocr"]
+        try postMouseClick(at: location, button: button, clickCount: clickCount, modifiers: modifiers)
+        return ["clicked": true, "target": ref, "dispatchMode": "mouse", "via": "ocr", "button": button, "clickCount": clickCount]
     }
 
     private func drag(_ app: NSRunningApplication, _ window: Window, _ params: [String: Any],
@@ -1106,6 +1198,85 @@ private final class Desktop {
         return ["uploaded": true, "fileCount": paths.count, "dispatchMode": "clipboard"] as [String: Any]
     }
 
+    private func typeFocused(_ app: NSRunningApplication, _ window: Window, text: String, clearFirst: Bool,
+                             deadline: Double?) async throws -> [String: Any] {
+        let root = AXUIElementCreateApplication(app.processIdentifier)
+        if let focused = elementAttribute(root, kAXFocusedUIElementAttribute),
+           isWithin(focused, roots: [window.element] + windowExtras(app, window)) {
+            var settable: DarwinBoolean = false
+            if attribute(focused, kAXEnabledAttribute) as? Bool != false,
+               AXUIElementIsAttributeSettable(focused, kAXValueAttribute as CFString, &settable) == .success,
+               settable.boolValue {
+                let previous = string(focused, kAXValueAttribute)
+                if clearFirst || previous != nil {
+                    window.capture = nil
+                    let status = AXUIElementSetAttributeValue(focused, kAXValueAttribute as CFString, ((clearFirst ? "" : previous ?? "") + text) as CFString)
+                    if status == .success {
+                        return ["typed": true, "textLength": text.utf16.count, "dispatchMode": "ax"] as [String: Any]
+                    }
+                }
+            }
+        }
+        try await ensureForeground(app, window, deadline: deadline)
+        guard isForeground(app, window) else {
+            throw Failure(message: "The target window lost focus before typing.")
+        }
+        try checkActionDeadline(deadline)
+        try requireActionsResumed()
+        if clearFirst {
+            if let downA = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: true),
+               let upA = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: false),
+               let downDel = CGEvent(keyboardEventSource: nil, virtualKey: 51, keyDown: true),
+               let upDel = CGEvent(keyboardEventSource: nil, virtualKey: 51, keyDown: false) {
+                downA.flags = .maskCommand; upA.flags = .maskCommand
+                downA.post(tap: .cghidEventTap); upA.post(tap: .cghidEventTap)
+                try? await Task.sleep(for: .milliseconds(40))
+                downDel.post(tap: .cghidEventTap); upDel.post(tap: .cghidEventTap)
+                try? await Task.sleep(for: .milliseconds(40))
+            }
+        }
+        if text.isEmpty {
+            window.capture = nil
+            return ["typed": true, "textLength": 0, "dispatchMode": "keyboard"] as [String: Any]
+        }
+        guard let downV = CGEvent(keyboardEventSource: nil, virtualKey: 9, keyDown: true),
+              let upV = CGEvent(keyboardEventSource: nil, virtualKey: 9, keyDown: false) else {
+            throw Failure(message: "macOS could not create the paste key events.")
+        }
+        downV.flags = .maskCommand
+        upV.flags = .maskCommand
+        let pasteboard = NSPasteboard.general
+        let savedItems: [[(NSPasteboard.PasteboardType, Data)]] = (pasteboard.pasteboardItems ?? []).map { item in
+            item.types.compactMap { type in
+                guard let data = item.data(forType: type) else { return nil }
+                return (type, data)
+            }
+        }
+        pasteboard.clearContents()
+        var stagedChangeCount = pasteboard.changeCount
+        defer {
+            if pasteboard.changeCount == stagedChangeCount {
+                pasteboard.clearContents()
+                let restored: [NSPasteboardItem] = savedItems.compactMap { entries in
+                    guard !entries.isEmpty else { return nil }
+                    let item = NSPasteboardItem()
+                    for (type, data) in entries { item.setData(data, forType: type) }
+                    return item
+                }
+                if !restored.isEmpty { _ = pasteboard.writeObjects(restored) }
+            }
+        }
+        guard pasteboard.setString(text, forType: .string) else {
+            throw Failure(message: "macOS could not stage the text on the clipboard.")
+        }
+        stagedChangeCount = pasteboard.changeCount
+        window.capture = nil
+        downV.post(tap: .cghidEventTap)
+        upV.post(tap: .cghidEventTap)
+        try? await Task.sleep(for: .milliseconds(150))
+        return ["typed": true, "textLength": text.utf16.count, "dispatchMode": "clipboard"] as [String: Any]
+    }
+
     func run(_ command: String, _ params: [String: Any], deadline: Double?) async throws -> Any {
         switch command {
         case "apps": return appOptions(runningOnly: params["operation"] as? String == "attach")
@@ -1151,7 +1322,7 @@ private final class Desktop {
         }
         let window = try requireWindow(app, params)
         follow(app, tab: window)
-        if ["click", "clickPoint", "type", "scroll", "pressKey", "drag", "upload", "closeWindow"].contains(command) {
+        if ["click", "clickPoint", "hover", "type", "scroll", "pressKey", "drag", "upload", "closeWindow"].contains(command) {
             try requireActionsResumed()
         }
         switch command {
@@ -1164,6 +1335,7 @@ private final class Desktop {
         case "pressKey": return try await pressKey(app, window, params, deadline: deadline)
         case "drag": return try await drag(app, window, params, deadline: deadline)
         case "upload": return try await upload(app, window, params, deadline: deadline)
+        case "hover": return try await hover(app, window, params, deadline: deadline)
         case "closeWindow":
             guard let button = elementAttribute(window.element, kAXCloseButtonAttribute) else {
                 throw Failure(message: "This window does not expose a close button.")
@@ -1184,26 +1356,50 @@ private final class Desktop {
             throw Failure(message: "The window is still open. Check for a confirmation dialog.", precondition: false)
         case "clickPoint": return try await clickPoint(app, window, params, deadline: deadline)
         case "click":
+            let button = params["button"] as? String ?? "left"
+            let clickCount = params["clickCount"] as? Int ?? 1
+            let modifiers = params["modifiers"] as? [String] ?? []
+            let mouseOnly = params["mouseOnly"] as? Bool == true || button != "left" || clickCount > 1 || !modifiers.isEmpty
             if let ref = params["ref"] as? String, let ocr = window.ocrRefs[ref] {
-                return try await clickOcr(app, window, ref, ocr, mouseOnly: params["mouseOnly"] as? Bool == true, deadline: deadline)
-            }
-            if params["mouseOnly"] as? Bool == true {
-                throw Failure(message: "Desktop AX control reference clicks support clickMode auto.")
+                return try await clickOcr(app, window, ref, ocr, mouseOnly: mouseOnly, button: button, clickCount: clickCount, modifiers: modifiers, deadline: deadline)
             }
             let element = try referencedElement(app, window, params)
+            if mouseOnly {
+                guard let elementBounds = frame(element), !elementBounds.isEmpty else {
+                    throw Failure(message: "The referenced macOS control has no screen bounds for mouse clicking.")
+                }
+                let location = CGPoint(x: elementBounds.midX, y: elementBounds.midY)
+                try await ensureForeground(app, window, deadline: deadline)
+                guard mouseTargetsWindow(at: location, window: window, captureID: nil) else {
+                    throw Failure(message: "The control click point is obstructed or macOS could not verify its target window.")
+                }
+                guard isForeground(app, window) else {
+                    throw Failure(message: "The target window lost focus before the click.")
+                }
+                try checkActionDeadline(deadline)
+                window.capture = nil
+                try postMouseClick(at: location, button: button, clickCount: clickCount, modifiers: modifiers)
+                return ["clicked": true, "target": params["ref"] as? String ?? "", "dispatchMode": "mouse", "button": button, "clickCount": clickCount] as [String: Any]
+            }
             window.capture = nil
             try press(element)
             return ["clicked": true, "target": params["ref"] as? String ?? ""] as [String: Any]
         case "type":
+            guard let text = params["text"] as? String else {
+                throw Failure(message: "Supply text for page_type.")
+            }
+            let clear = params["clearFirst"] as? Bool == true
+            if params["ref"] as? String == ":focus" {
+                return try await typeFocused(app, window, text: text, clearFirst: clear, deadline: deadline)
+            }
             if let ref = params["ref"] as? String, window.ocrRefs[ref] != nil {
-                throw Failure(message: "OCR references support page_click and page_drag. Click the target to focus it, then use page_press or re-snapshot.")
+                throw Failure(message: "OCR references support page_click, page_hover, and page_drag. Click the target to focus it, then call page_type with selector \":focus\".")
             }
             let element = try referencedElement(app, window, params)
             var settable: DarwinBoolean = false
-            guard let text = params["text"] as? String, attribute(element, kAXEnabledAttribute) as? Bool != false,
+            guard attribute(element, kAXEnabledAttribute) as? Bool != false,
                   AXUIElementIsAttributeSettable(element, kAXValueAttribute as CFString, &settable) == .success,
                   settable.boolValue else { throw Failure(message: "macOS does not expose a writable value for this control.") }
-            let clear = params["clearFirst"] as? Bool == true
             let previous = string(element, kAXValueAttribute)
             guard clear || previous != nil else { throw Failure(message: "Set clearFirst to replace the text field's unreadable value.") }
             window.capture = nil

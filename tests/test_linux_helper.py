@@ -119,7 +119,7 @@ class LinuxHelperTests(unittest.TestCase):
         params = self.attached()
         self.assertFalse(params['screenshot'])
         self.assertFalse(params['owned'])
-        self.assertEqual(params['unavailable'], ['page_press', 'page_drag', 'page_upload'])
+        self.assertEqual(params['unavailable'], ['page_press', 'page_drag', 'page_hover', 'page_upload'])
         tree = self.snapshot(params)['tree']
         self.assertNotIn('private-value', str(tree))
         self.assertEqual(next(child for child in tree['children'] if child['name'] == 'Search')['role'], 'textbox')
@@ -653,7 +653,7 @@ class GraphicalSessionDiscoveryTests(unittest.TestCase):
         self.assertEqual(res, {'clicked': True, 'target': '@e99', 'dispatchMode': 'mouse', 'via': 'ocr'})
         self.assertEqual(drags, [(77, (220, 140), (220, 140), 0)])
 
-        with self.assertRaisesRegex(Failure, 'OCR references support page_click and page_drag'):
+        with self.assertRaisesRegex(Failure, 'OCR references support page_click, page_hover, and page_drag'):
             desktop.type_into(window, {'ref': '@e99', 'text': 'hello'})
 
         # Window moved -> stale OCR ref rejected
@@ -661,3 +661,55 @@ class GraphicalSessionDiscoveryTests(unittest.TestCase):
         with self.assertRaisesRegex(Failure, 'moved or resized'):
             desktop.click(window, {'pid': 601, 'ref': '@e99'})
         self.assertEqual(window.ocr_refs, {})
+
+    def test_hover_right_double_click_focus_type_and_horizontal_scroll(self):
+        root = Node('desktop frame', 'desktop')
+        app = Node('application', 'Editor', pid=701)
+        win = Node('frame', 'Doc')
+        pane = Node('scroll pane', 'Canvas')
+        hbar = Node('scroll bar', 'HScroll', states={'ENABLED', 'SENSITIVE', 'SHOWING', 'HORIZONTAL'})
+        hbar.range = [0.0, 100.0, 20.0]
+        field = Node('text', 'Input', states={'ENABLED', 'SENSITIVE', 'SHOWING', 'EDITABLE', 'FOCUSED'}, value='abc')
+        pane.add(hbar)
+        win.add(pane, field)
+        app.add(win)
+        root.add(app)
+        ax = SimpleNamespace(get_desktop=lambda _: root, StateType=States(), CoordType=SimpleNamespace(SCREEN=0))
+        events = []
+        geom = (0, 0, 800, 600)
+        target = SimpleNamespace(id=88)
+        x11 = SimpleNamespace(
+            input_available=True,
+            capture_available=True,
+            target=lambda *_: target,
+            geometry=lambda _: geom,
+            hover=lambda win_t, pt: events.append(('hover', win_t.id, pt)),
+            click=lambda win_t, pt, button='left', click_count=1, modifiers=(): events.append(
+                ('click', win_t.id, pt, button, click_count, list(modifiers))
+            ),
+        )
+        desktop = Desktop(ax, x11=x11, start=lambda pid: 's1')
+        window = Window(1, win)
+        window.capture = (target.id, geom)
+        window.ocr_refs['@e10'] = {'target_id': 88, 'geometry': geom, 'x': 120, 'y': 90, 'text': 'Item'}
+
+        # Hover OCR ref
+        self.assertEqual(desktop.x11_action('hover', SimpleNamespace(pid=701), window, {'ref': '@e10'}),
+                         {'hovered': True, 'dispatchMode': 'mouse'})
+        # Right double-click with Shift modifier on OCR ref
+        res = desktop.click(window, {'pid': 701, 'ref': '@e10', 'button': 'right', 'clickCount': 2, 'modifiers': ['Shift']})
+        self.assertEqual(res, {'clicked': True, 'target': '@e10', 'dispatchMode': 'mouse', 'via': 'ocr', 'button': 'right', 'clickCount': 2})
+        self.assertEqual(events, [
+            ('hover', 88, (120, 90)),
+            ('click', 88, (120, 90), 'right', 2, ['Shift']),
+        ])
+
+        # :focus typing
+        typed = desktop.type_into(window, {'ref': ':focus', 'text': 'def', 'clearFirst': False})
+        self.assertEqual(typed, {'typed': True, 'textLength': 3})
+        self.assertEqual(field.value, 'abcdef')
+
+        # Horizontal scroll
+        scrolled = desktop.scroll(window, {'direction': 'right', 'distance': 480})
+        self.assertEqual(scrolled, {'scrolled': True, 'direction': 'right'})
+        self.assertAlmostEqual(hbar.range[2], 40.0)

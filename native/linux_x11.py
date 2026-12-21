@@ -186,6 +186,50 @@ class X11:
         if not self.active(window):
             raise Failure('Physical input requires the target X11 window in the foreground.')
 
+    def hover(self, window, point):
+        self.ready(window)
+        if not self.target_at(window, point):
+            raise Failure('The X11 hover point must be unobstructed within the target window.')
+        self.xtest.fake_input(self.display, self.x.MotionNotify, x=point[0], y=point[1])
+        self.display.sync()
+
+    def click(self, window, point, button='left', click_count=1, modifiers=()):
+        self.ready(window)
+        button_map = {'left': 1, 'middle': 2, 'right': 3}
+        btn = button_map.get(button, 1)
+        mods = {'control': 'Control_L', 'ctrl': 'Control_L', 'shift': 'Shift_L', 'alt': 'Alt_L',
+                'super': 'Super_L', 'meta': 'Super_L', 'command': 'Super_L', 'cmd': 'Super_L'}
+        if any(mod.lower() not in mods for mod in modifiers):
+            raise Failure('This X11 click modifier is unavailable.')
+        modifier_codes = list(dict.fromkeys(
+            self.display.keysym_to_keycode(self.keys.string_to_keysym(mods[mod.lower()]))
+            for mod in modifiers
+        ))
+        if 0 in modifier_codes:
+            raise Failure('The X11 keymap does not contain a requested modifier.')
+        if not self.target_at(window, point):
+            raise Failure('The X11 click point must be unobstructed within the target window.')
+        self.xtest.fake_input(self.display, self.x.MotionNotify, x=point[0], y=point[1])
+        self.display.sync()
+        if not self.active(window) or not self.target_at(window, point):
+            raise Failure('The target X11 window changed before the click.')
+        held = []
+        try:
+            for code in modifier_codes:
+                self.xtest.fake_input(self.display, self.x.KeyPress, code)
+                held.append(code)
+            self.display.sync()
+            for index in range(max(1, int(click_count))):
+                self.xtest.fake_input(self.display, self.x.ButtonPress, btn)
+                self.xtest.fake_input(self.display, self.x.ButtonRelease, btn)
+                self.display.sync()
+                if index + 1 < click_count:
+                    time.sleep(0.04)
+        finally:
+            for code in reversed(held):
+                self.xtest.fake_input(self.display, self.x.KeyRelease, code)
+            self.display.sync()
+
     def drag(self, window, start, end, duration):
         self.ready(window)
         if self.root.query_pointer().mask & self.x.Button1Mask:

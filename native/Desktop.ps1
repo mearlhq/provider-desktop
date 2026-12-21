@@ -132,6 +132,31 @@ public static class MearlWin32 {
         var hit = WindowFromPoint(new Point { X = x, Y = y });
         return hit == window || GetAncestor(hit, 2) == window;
     }
+    public static bool Hover(IntPtr window, int x, int y) {
+        if (GetForegroundWindow() != window || !ContainsPoint(window, x, y)) return false;
+        return SetCursorPos(x, y);
+    }
+    public static bool Click(IntPtr window, int x, int y, string button, int clickCount, byte[] modifiers) {
+        if (GetForegroundWindow() != window || !ContainsPoint(window, x, y)) return false;
+        uint downFlag = 2, upFlag = 4;
+        int checkKey = 1;
+        if (button == "right") { downFlag = 8; upFlag = 16; checkKey = 2; }
+        else if (button == "middle") { downFlag = 32; upFlag = 64; checkKey = 4; }
+        if (GetAsyncKeyState(checkKey) < 0) return false;
+        if (!SetCursorPos(x, y)) return false;
+        foreach (byte modifier in modifiers) keybd_event(modifier, 0, 0, UIntPtr.Zero);
+        try {
+            int count = Math.Max(1, clickCount);
+            for (int i = 0; i < count; i++) {
+                mouse_event(downFlag, 0, 0, 0, UIntPtr.Zero);
+                mouse_event(upFlag, 0, 0, 0, UIntPtr.Zero);
+                if (i + 1 < count) Thread.Sleep(40);
+            }
+        } finally {
+            for (int i = modifiers.Length - 1; i >= 0; i--) keybd_event(modifiers[i], 0, 2, UIntPtr.Zero);
+        }
+        return true;
+    }
     public static bool Drag(IntPtr window, int x, int y, int endX, int endY, int duration) {
         if (GetForegroundWindow() != window || !ContainsPoint(window, x, y) ||
             !ContainsPoint(window, endX, endY) || (GetAsyncKeyState(1) < 0)) return false;
@@ -759,6 +784,7 @@ function Read-Screenshot($window) {
 
 function Scroll-Window($params, $window) {
     $id = [System.Windows.Automation.ScrollPattern]::Pattern
+    $horizontal = $params.direction -in @('left', 'right')
     $element = $window.element
     if ($params.ref) { $element = Get-Reference $window $params.ref }
     $pattern = Get-Pattern $element $id
@@ -767,17 +793,39 @@ function Scroll-Window($params, $window) {
             [System.Windows.Automation.AutomationElement]::IsScrollPatternAvailableProperty, $true)
         $eligible = @(foreach ($candidate in $element.FindAll([System.Windows.Automation.TreeScope]::Descendants, $predicate)) {
             $scroll = Get-Pattern $candidate $id
-            if ($scroll -and $scroll.Current.VerticallyScrollable -and (Within-Window $candidate $window)) { $scroll }
-
+            $canScroll = if ($horizontal) { $scroll -and $scroll.Current.HorizontallyScrollable } else { $scroll -and $scroll.Current.VerticallyScrollable }
+            if ($canScroll -and (Within-Window $candidate $window)) { $scroll }
         })
         if ($eligible.Count -gt 1) { Fail 'Multiple scroll areas are available. Use @eN to select one.' }
         if ($eligible.Count -eq 1) { $pattern = $eligible[0] }
     } elseif ($params.ref -and $params.containerPolicy -ne 'self') {
-        while ($element -and (!$pattern -or !$pattern.Current.VerticallyScrollable)) {
+        while ($element -and (!$pattern -or -not $(if ($horizontal) { $pattern.Current.HorizontallyScrollable } else { $pattern.Current.VerticallyScrollable }))) {
             if ($element.Equals($window.element)) { break }
             $element = $script:walker.GetParent($element)
             if ($element) { $pattern = Get-Pattern $element $id }
         }
+    }
+    if ($horizontal) {
+        if (!$pattern -or !$pattern.Current.HorizontallyScrollable) { Fail 'No horizontal UI Automation scrolling is available for this target.' }
+        $current = $pattern.Current.HorizontalScrollPercent
+        if ($current -ge 0) {
+            $step = [Math]::Min(100, 15 * [double]$params.distance / 400)
+            $next = if ($params.direction -eq 'left') { [Math]::Max(0, $current - $step) } else { [Math]::Min(100, $current + $step) }
+            if ($next -eq $current) { return @{ scrolled = $false; direction = $params.direction } }
+            try {
+                $pattern.SetScrollPercent($next, [System.Windows.Automation.ScrollPattern]::NoScroll)
+                return @{ scrolled = $true; direction = $params.direction }
+            } catch {}
+        }
+        $amount = if ($params.direction -eq 'left') {
+            if ([double]$params.distance -ge 400) { [System.Windows.Automation.ScrollAmount]::LargeDecrement }
+            else { [System.Windows.Automation.ScrollAmount]::SmallDecrement }
+        } else {
+            if ([double]$params.distance -ge 400) { [System.Windows.Automation.ScrollAmount]::LargeIncrement }
+            else { [System.Windows.Automation.ScrollAmount]::SmallIncrement }
+        }
+        $pattern.Scroll($amount, [System.Windows.Automation.ScrollAmount]::NoAmount)
+        return @{ scrolled = $true; direction = $params.direction }
     }
     if (!$pattern -or !$pattern.Current.VerticallyScrollable) { Fail 'No vertical UI Automation scrolling is available for this target.' }
     $current = $pattern.Current.VerticalScrollPercent
@@ -985,10 +1033,24 @@ function Invoke-Request([string]$command, $params) {
             return $res
         }
         'click' {
+            $btn = if ($params.button) { [string]$params.button } else { 'left' }
+            $count = if ($params.clickCount) { [int]$params.clickCount } else { 1 }
+            $modList = [Collections.Generic.List[byte]]::new()
+            if ($params.modifiers) {
+                foreach ($m in @($params.modifiers)) {
+                    $code = switch (([string]$m).ToLowerInvariant()) {
+                        'shift' { [byte]0x10 } 'control' { [byte]0x11 } 'ctrl' { [byte]0x11 } 'alt' { [byte]0x12 } 'meta' { [byte]0x5B } 'win' { [byte]0x5B }
+                        default { Fail "Unsupported Windows click modifier: $m" }
+                    }
+                    if (!$modList.Contains($code)) { $modList.Add($code) }
+                }
+            }
+            $modBytes = $modList.ToArray()
+            $forceMouse = [bool]$params.mouseOnly -or $btn -ne 'left' -or $count -gt 1 -or $modBytes.Length -gt 0
             $ocr = $window.ocrRefs[[string]$params.ref]
             if ($ocr) {
                 $pt = Get-Point ([string]$params.ref) $window
-                if (!$params.mouseOnly) {
+                if (!$forceMouse) {
                     $action = Get-PointAction $pt $window
                     if ($action) {
                         $window.capture = $null
@@ -996,20 +1058,58 @@ function Invoke-Request([string]$command, $params) {
                         return @{ clicked = $true; target = $params.ref; dispatchMode = 'uia'; via = 'ocr' }
                     }
                 }
-                if (![MearlWin32]::Drag($window.hwnd, $pt.x, $pt.y, $pt.x, $pt.y, 0)) {
+                if (![MearlWin32]::Click($window.hwnd, $pt.x, $pt.y, $btn, $count, $modBytes)) {
                     Fail 'Physical input requires the Windows target in the foreground and unobstructed endpoints.'
                 }
                 $window.capture = $null
-                return @{ clicked = $true; target = $params.ref; dispatchMode = 'mouse'; via = 'ocr' }
+                return @{ clicked = $true; target = $params.ref; dispatchMode = 'mouse'; via = 'ocr'; button = $btn; clickCount = $count }
             }
-            if ($params.mouseOnly) { Fail 'Desktop UIA control reference clicks support clickMode auto.' }
-            Invoke-Control (Get-ControlAction (Get-Reference $window $params.ref))
+            $element = Get-Reference $window $params.ref
+            if ($forceMouse) {
+                $pt = Get-Point ([string]$params.ref) $window
+                if (![MearlWin32]::Click($window.hwnd, $pt.x, $pt.y, $btn, $count, $modBytes)) {
+                    Fail 'Physical input requires the Windows target in the foreground and unobstructed endpoints.'
+                }
+                $window.capture = $null
+                return @{ clicked = $true; target = $params.ref; dispatchMode = 'mouse'; button = $btn; clickCount = $count }
+            }
+            Invoke-Control (Get-ControlAction $element)
             $window.capture = $null
             return @{ clicked = $true; target = $params.ref; dispatchMode = 'uia' }
         }
+        'hover' {
+            $pt = Get-Point $(if ($params.ref) { [string]$params.ref } else { $params.point }) $window
+            if (![MearlWin32]::Hover($window.hwnd, $pt.x, $pt.y)) {
+                Fail 'Physical hover requires the Windows target in the foreground and an unobstructed target point.'
+            }
+            return @{ hovered = $true; dispatchMode = 'mouse' }
+        }
         'type' {
+            if ([string]$params.ref -eq ':focus') {
+                $focused = [System.Windows.Automation.AutomationElement]::FocusedElement
+                if ($focused -and (Within-Window $focused $window)) {
+                    try {
+                        $result = Set-ControlText $focused $params $window
+                        $window.capture = $null
+                        return $result
+                    } catch {}
+                }
+                if ($params.clearFirst) {
+                    if (![MearlWin32]::Press($window.hwnd, 0x41, [byte[]]@(0x11))) {
+                        Fail 'Typing into :focus requires the Windows target in the foreground.'
+                    }
+                    Start-Sleep -Milliseconds 30
+                    [void][MearlWin32]::Press($window.hwnd, 0x08, [byte[]]@())
+                    Start-Sleep -Milliseconds 30
+                }
+                if ($params.text -and ![MearlWin32]::TypeText($window.hwnd, [string]$params.text)) {
+                    Fail 'Typing into :focus requires the Windows target in the foreground.'
+                }
+                $window.capture = $null
+                return @{ typed = $true; textLength = ([string]$params.text).Length; dispatchMode = 'keyboard' }
+            }
             if ($window.ocrRefs[[string]$params.ref]) {
-                Fail 'OCR references support page_click and page_drag. Click the target to focus it, then use page_press or re-snapshot.'
+                Fail 'OCR references support page_click, page_hover, and page_drag. Click the target to focus it, then call page_type with selector ":focus".'
             }
             $element = Get-Reference $window $params.ref
             $result = Set-ControlText $element $params $window
@@ -1047,20 +1147,40 @@ function Invoke-Request([string]$command, $params) {
             $from = Get-Point $(if ($command -eq 'drag') { $params.from } else { $params.point }) $window
             $to = if ($command -eq 'drag') { Get-Point $params.to $window } else { $from }
             $duration = if ($command -eq 'drag') { [int]$params.durationMs } else { 0 }
-            if ($command -eq 'clickPoint' -and !$params.mouseOnly) {
-                $action = Get-PointAction $from $window
-                if ($action) {
-                    $window.capture = $null
-                    Invoke-Control $action
-                    return @{ clicked = $true; dispatchMode = 'uia' }
+            if ($command -eq 'clickPoint') {
+                $btn = if ($params.button) { [string]$params.button } else { 'left' }
+                $count = if ($params.clickCount) { [int]$params.clickCount } else { 1 }
+                $modList = [Collections.Generic.List[byte]]::new()
+                if ($params.modifiers) {
+                    foreach ($m in @($params.modifiers)) {
+                        $code = switch (([string]$m).ToLowerInvariant()) {
+                            'shift' { [byte]0x10 } 'control' { [byte]0x11 } 'ctrl' { [byte]0x11 } 'alt' { [byte]0x12 } 'meta' { [byte]0x5B } 'win' { [byte]0x5B }
+                            default { Fail "Unsupported Windows click modifier: $m" }
+                        }
+                        if (!$modList.Contains($code)) { $modList.Add($code) }
+                    }
                 }
+                $modBytes = $modList.ToArray()
+                $forceMouse = [bool]$params.mouseOnly -or $btn -ne 'left' -or $count -gt 1 -or $modBytes.Length -gt 0
+                if (!$forceMouse) {
+                    $action = Get-PointAction $from $window
+                    if ($action) {
+                        $window.capture = $null
+                        Invoke-Control $action
+                        return @{ clicked = $true; dispatchMode = 'uia' }
+                    }
+                }
+                if (![MearlWin32]::Click($window.hwnd, $from.x, $from.y, $btn, $count, $modBytes)) {
+                    Fail 'Physical input requires the Windows target in the foreground and unobstructed endpoints.'
+                }
+                $window.capture = $null
+                return @{ clicked = $true; dispatchMode = 'mouse'; button = $btn; clickCount = $count }
             }
             if (![MearlWin32]::Drag($window.hwnd, $from.x, $from.y, $to.x, $to.y, $duration)) {
                 Fail 'Physical input requires the Windows target in the foreground and unobstructed endpoints.'
             }
             $window.capture = $null
-            if ($command -eq 'drag') { return @{ dragged = $true } }
-            return @{ clicked = $true; dispatchMode = 'mouse' }
+            return @{ dragged = $true }
         }
         default { Fail 'Unknown Windows helper command.' }
     }

@@ -11,13 +11,14 @@ import {
   type BrowserProviderOpenOperation, type JsonObject, type ProviderContext, type ProviderPackageMetadata, type ProviderStringSchema,
 } from '@mearl/provider';
 import { DesktopHelper, HelperError } from './helper.js';
+import { detectProcessCdp } from './cdp-detect.js';
 
 const { version, mearl: { provider } } = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')) as {
   version: string; mearl: { provider: ProviderPackageMetadata };
 };
 const { providerId, name, protocolVersion, browserType } = provider;
 const actions = [
-  'tab_list', 'tab_close', 'page_snapshot', 'page_click', 'page_type',
+  'tab_list', 'tab_close', 'page_snapshot', 'page_click', 'page_hover', 'page_type',
   'page_scroll', 'page_press', 'page_drag', 'page_upload', 'page_wait', 'run_actions', 'browser_release',
 ] satisfies ProviderAction[];
 const platform = process.platform === 'linux' ? 'linux' : process.platform === 'win32' ? 'windows' : 'macos';
@@ -81,7 +82,7 @@ async function invoke(request: ProviderActionContext): Promise<unknown> {
       throw new PageActionPreconditionError('Linux window screenshots require X11, python3-xlib, and Composite.');
     if (platform === 'linux' && action === 'page_upload')
       throw new PageActionPreconditionError('Linux file upload requires X11, python3-xlib, XTEST, and xclip.');
-    if (platform === 'linux' && (action === 'page_press' || action === 'page_drag'))
+    if (platform === 'linux' && (action === 'page_press' || action === 'page_drag' || action === 'page_hover'))
       throw new PageActionPreconditionError('Linux physical input requires X11, python3-xlib, and XTEST. Use @eN for AT-SPI actions.');
     throw new PageActionPreconditionError(`${action} is unavailable for ${appLabel} windows.`);
   }
@@ -103,9 +104,9 @@ async function invoke(request: ProviderActionContext): Promise<unknown> {
         return await call('closeWindow', { tabId: data.tabId });
       case 'page_scroll':
         validateOptions(action, data, ['direction', 'distance', 'selector', 'containerPolicy']);
-        if (!['up', 'down', 'top', 'bottom'].includes(String(data.direction)) ||
+        if (!['up', 'down', 'left', 'right', 'top', 'bottom'].includes(String(data.direction)) ||
             (data.containerPolicy !== undefined && !['self', 'nearest'].includes(String(data.containerPolicy))))
-          throw new PageActionPreconditionError('Supply a scroll direction and an optional containerPolicy of self or nearest.');
+          throw new PageActionPreconditionError('Supply a scroll direction (up, down, left, right, top, or bottom) and an optional containerPolicy of self or nearest.');
         if (data.selector !== undefined && (typeof data.selector !== 'string' || !/^@e\d+$/.test(data.selector)))
           throw new PageActionPreconditionError('Use a current @eN to select the scroll area.');
         return await call('scroll', { ...data, ref: data.selector, distance: bounded(data.distance, 'distance', 400, 10_000) });
@@ -177,22 +178,42 @@ async function invoke(request: ProviderActionContext): Promise<unknown> {
         };
       }
       case 'page_click': {
-        validateOptions(action, data, ['selector', 'point', 'clickMode']);
-        if (data.point !== undefined && data.selector === undefined) {
-          if (data.clickMode !== undefined && data.clickMode !== 'auto' && data.clickMode !== 'mouse')
-            throw new PageActionPreconditionError('Desktop window coordinate clicks support clickMode auto or mouse.');
-          return await call('clickPoint', { tabId: data.tabId, point: data.point, mouseOnly: data.clickMode === 'mouse' });
-        }
+        validateOptions(action, data, ['selector', 'point', 'clickMode', 'button', 'clickCount', 'modifiers']);
+        const button = data.button ?? 'left';
+        if (button !== 'left' && button !== 'right' && button !== 'middle')
+          throw new PageActionPreconditionError('Desktop click button must be left, right, or middle.');
+        const clickCount = data.clickCount === undefined ? 1 : bounded(data.clickCount, 'clickCount', 1, 3);
+        const modifiers = data.modifiers ?? [];
+        if (!Array.isArray(modifiers) || modifiers.length > 4 || modifiers.some(key => typeof key !== 'string' || !key.length))
+          throw new PageActionPreconditionError('Desktop click modifiers must be an array of up to 4 modifier names.');
         if (data.clickMode !== undefined && data.clickMode !== 'auto' && data.clickMode !== 'mouse')
-          throw new PageActionPreconditionError('Desktop control reference clicks support clickMode auto or mouse.');
+          throw new PageActionPreconditionError('Desktop clicks support clickMode auto or mouse.');
+        const mouseOnly = data.clickMode === 'mouse' || button !== 'left' || clickCount > 1 || modifiers.length > 0;
+        if (data.point !== undefined && data.selector === undefined) {
+          return await call('clickPoint', { tabId: data.tabId, point: data.point, mouseOnly, button, clickCount, modifiers });
+        }
         if (data.point !== undefined || typeof data.selector !== 'string' || !/^@e\d+$/.test(data.selector))
           throw new PageActionPreconditionError('Use a control @eN from page_snapshot or a point from page_screenshot.');
-        return await call('click', { tabId: data.tabId, ref: data.selector, mouseOnly: data.clickMode === 'mouse' });
+        return await call('click', { tabId: data.tabId, ref: data.selector, mouseOnly, button, clickCount, modifiers });
+      }
+      case 'page_hover': {
+        validateOptions(action, data, ['selector', 'point']);
+        if (data.point !== undefined && data.selector === undefined) {
+          if (!data.point || typeof data.point !== 'object' || !('x' in data.point) || !('y' in data.point) ||
+              typeof (data.point as { x: unknown }).x !== 'number' || typeof (data.point as { y: unknown }).y !== 'number' ||
+              !Number.isFinite((data.point as { x: number }).x) || !Number.isFinite((data.point as { y: number }).y))
+            throw new PageActionPreconditionError('Supply a valid screenshot point for page_hover.');
+          return await call('hover', { tabId: data.tabId, point: data.point });
+        }
+        if (data.point !== undefined || typeof data.selector !== 'string' || !/^@e\d+$/.test(data.selector))
+          throw new PageActionPreconditionError('Use a control @eN from page_snapshot or a point from page_screenshot for page_hover.');
+        return await call('hover', { tabId: data.tabId, ref: data.selector });
       }
       case 'page_type': {
         validateOptions(action, data, ['selector', 'text', 'clearFirst']);
-        if (typeof data.selector !== 'string' || !/^@e\d+$/.test(data.selector) || typeof data.text !== 'string')
-          throw new PageActionPreconditionError('Use a text field @eN from page_snapshot and supply text.');
+        const validSelector = typeof data.selector === 'string' && (data.selector === ':focus' || /^@e\d+$/.test(data.selector));
+        if (!validSelector || typeof data.text !== 'string')
+          throw new PageActionPreconditionError('Use a text field @eN from page_snapshot or :focus and supply text.');
         return await call('type', { tabId: data.tabId, ref: data.selector, text: data.text, clearFirst: data.clearFirst === true });
       }
       case 'page_upload': {
@@ -233,10 +254,12 @@ async function invoke(request: ProviderActionContext): Promise<unknown> {
   }
 }
 
-function openApp(operation: BrowserProviderOpenOperation, { appId, background, backgroundKeyboard }: JsonObject, { deadline }: ProviderContext) {
+function openApp(operation: BrowserProviderOpenOperation, { appId, background, backgroundKeyboard, cdpPort }: JsonObject, { deadline }: ProviderContext) {
   return serialize(async () => {
     if (backgroundKeyboard !== undefined && (platform !== 'macos' || typeof backgroundKeyboard !== 'boolean'))
       throw new Error('backgroundKeyboard is a boolean option for macOS Desktop apps.');
+    if (cdpPort !== undefined && (!Number.isSafeInteger(cdpPort) || Number(cdpPort) < 1 || Number(cdpPort) > 65_535))
+      throw new Error('cdpPort must be a valid TCP port between 1 and 65535.');
     if (operation === 'attach' && background !== undefined)
       throw new Error('background is only available for browser_manage launch.');
     if (operation === 'launch' && typeof appId === 'string' && appId.startsWith('pid:'))
@@ -249,6 +272,7 @@ function openApp(operation: BrowserProviderOpenOperation, { appId, background, b
       const key = createHash('sha256').update(`${process.pid}\0${++attachment}\0${app.appId}\0${app.pid}\0${app.started}`).digest('hex').slice(0, 20);
       browserId = `${idPrefix}:${key}`;
     }
+    const detectedCdp = await detectProcessCdp(app.pid, typeof cdpPort === 'number' ? cdpPort : undefined);
     const connected = !app.accessibilityMessage;
     const supported = actions.filter(action => !app.unavailable?.includes(action));
     const browser: ProviderBrowser = {
@@ -259,6 +283,7 @@ function openApp(operation: BrowserProviderOpenOperation, { appId, background, b
         screenshot: app.screenshot ? 'native' : 'none',
       } } : { kind: 'none' },
       details: { platform, appId: app.appId,
+        ...(detectedCdp ? { cdpPort: detectedCdp.port } : {}),
         ...(app.backgroundKeyboard && { backgroundKeyboard: true }),
         ...(app.accessibilityMessage && { pid: app.pid, accessibilityMessage: app.accessibilityMessage }),
       },

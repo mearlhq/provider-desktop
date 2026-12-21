@@ -75,8 +75,8 @@ npx @mearl/setup provider install @mearl/provider-desktop
 <summary>动作行为、焦点规则与平台验证边界</summary>
 
 - `page_snapshot`：`full` 模式读取系统无障碍树，支持 `ocr: "auto" | "always" | "off"`（默认 `auto`），无障碍树稀疏或存在自绘容器时自动调用系统 OCR 补盲并分配 `@eN`（`ocr_text`）引用，返回 `source: "ax+ocr"`。
-- `page_click` / `page_drag`：通过 `@eN` 执行控件动作；OCR 生成的 `@eN` 会换算坐标并在 `auto` 模式下优先探测下方控件静默点击，未命中再回退到前台物理点击（窗口移动或缩放会自动拒绝以防误点）。物理点击、按键和拖动要求目标窗口在前台且无遮挡。
-- `page_type` / `page_scroll` / `page_wait` / `page_press`：写入可编辑控件、操作滚动容器、等待文本或状态变化及发送常用键。
+- `page_click` / `page_hover` / `page_drag`：通过 `@eN` 或截图坐标执行控件动作；`page_click` 支持 `button`（`left` / `right` / `middle`）、`clickCount`（1–3，如双击）与 `modifiers`（修饰键组合点击），`page_hover` 移动光标触发悬停态。OCR 生成的 `@eN` 会换算坐标并在 `auto` 模式下优先探测下方控件静默点击，未命中（或指定右键/双击/修饰键）再回退到前台物理点击（窗口移动或缩放会自动拒绝以防误点）。物理点击、悬停、按键和拖动要求目标窗口在前台且无遮挡。
+- `page_type` / `page_scroll` / `page_wait` / `page_press`：写入可编辑控件（支持 `@eN` 或 `:focus`；macOS / Windows 在非 AX/UIA 可写焦点上自动回退到前台输入，Linux `:focus` 需当前聚焦控件暴露 AT-SPI 可编辑文本接口）、操作纵向与横向滚动容器（`up` / `down` / `left` / `right` / `top` / `bottom`）、等待文本或状态变化及发送常用键。启动或接入 Electron / CEF 应用时，若进程开启了 `--remote-debugging-port`（或传入 `cdpPort`），会自动校验并在 `browser.details.cdpPort` 暴露给 Mearl CDP 通道。
 - `page_upload`：向 `@eN` 目标控件粘贴 1–32 个本地文件（macOS 为 `Cmd+V` 并在粘贴后尽量恢复剪贴板，Windows 为 `CF_HDROP` + `Ctrl+V`，Linux X11 需 `xclip` + `Ctrl+V`，Wayland 不可用）。
 - **后台与焦点**：macOS 默认后台启动并优先走无障碍动作，菜单栏可随时暂停/恢复或开启窗口预览；Windows 默认非激活后台启动，前台交互可用 `background: false`；Linux X11 截图需 Composite、物理输入需 XTEST，Wayland 下仅支持 `@eN` 结构化操作。
 - **验证状态**：Windows Server 2022 已完成大部分原生动作验证（键盘回退焦点恢复、Windows 11 桌面 App 及各平台 `page_upload` 真机粘贴、Intel Mac 与 macOS 首次授权链路仍待更多真机验证）。
